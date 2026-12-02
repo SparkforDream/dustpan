@@ -1,0 +1,40 @@
+# Rust / Cargo build outputs
+/target/
+/desktop/src-tauri/target/
+**/*.rs.bk
+
+# Frontend / Node / Tauri build artifacts
+/desktop/node_modules/
+/desktop/dist/
+/desktop/tsconfig.tsbuildinfo
+/desktop/src-tauri/gen/schemas/
+
+# Local runtime & probe artifacts
+.agentsweep-webview/
+.dustpan-webview/
+/crates/fs/tmp/
+/crates/fs/wprobe/
+HANDOFF.md
+HANDOFF_PROMPT.md
+
+# Logs, temp files, Python / venv
+*.log
+*.tmp
+__pycache__/
+*.pyc
+.venv/
+build/
+
+# Secrets & certificates
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Editor & OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
