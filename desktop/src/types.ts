@@ -1,0 +1,157 @@
+export type ThingKind =
+  | "project"
+  | "dev-cache"
+  | "agent-data"
+  | "git-worktree"
+  | "media"
+  | "app-data"
+  | "model"
+  | "system"
+  | "large-file"
+  | "browser";
+
+export type Tier = "lossless" | "regenerable" | "yours" | "guide" | "erase";
+
+export type Confidence = "low" | "medium" | "high";
+
+export type Action =
+  | { kind: "delete"; paths: string[] }
+  | { kind: "command"; argv: string[]; cwd: string | null; targets: string[] }
+  | { kind: "git-worktree-remove"; path: string; force: boolean }
+  | { kind: "git-branch-delete"; branch: string }
+  | { kind: "compound"; members: string[] }
+  | { kind: "erase"; db: string; statements: string[] }
+  | { kind: "guide" };
+
+export interface ReclaimItem {
+  id: string;
+  label: string;
+  tier: Tier;
+  bytes: number;
+  estimate: number;
+  estimate_is_lower_bound?: boolean;
+  path: string | null;
+  action: Action;
+  restore: string | null;
+  reason: string;
+  preselected: boolean;
+  confidence: Confidence;
+  rule_id: string;
+  warnings: string[];
+  covers: string[];
+}
+
+export interface Thing {
+  id: string;
+  kind: ThingKind;
+  title: string;
+  path: string;
+  bytes: number;
+  last_active: string | null;
+  activity_source: string;
+  age_days: number | null;
+  detail: string | null;
+  markers: string[];
+  items: ReclaimItem[];
+}
+
+export interface Issue {
+  code: string;
+  path: string;
+  detail: string;
+}
+
+export interface Report {
+  schema: string;
+  as_of: string;
+  roots: string[];
+  scanned_files: number;
+  scanned_dirs: number;
+  issues: Issue[];
+  things: Thing[];
+}
+
+export interface ScanRequest {
+  roots: string[];
+  include_caches: boolean;
+  include_models: boolean;
+  include_frames: boolean;
+  include_browser: boolean;
+  include_worktrees: boolean;
+  include_temp: boolean;
+  include_agent_home: boolean;
+  combo_min_gain: number;
+}
+
+export interface ScanProgress {
+  stage: string;
+  message: string;
+  done_steps: number;
+  total_steps: number;
+  start_pct: number;
+  end_pct: number;
+}
+
+export interface PlanItemPreview {
+  id: string;
+  label: string;
+  tier: number;
+  estimate: number;
+  action_kind: string;
+  paths: string[];
+  argv: string[];
+  members: string[];
+  covered_by_combo: boolean;
+  restore: string | null;
+}
+
+export interface Outcome {
+  item_id: string;
+  label: string;
+  action: string;
+  status: "done" | "skipped" | "failed";
+  freed: number;
+  message: string;
+  detail?: string;
+  recycled?: boolean | null;
+  git_ref?: string;
+}
+
+export interface PlanPreview {
+  digest: string;
+  created_at: number;
+  max_age_hours: number;
+  items: PlanItemPreview[];
+  dry_outcomes: Outcome[];
+  total_estimate: number;
+}
+
+export interface JournalEntry {
+  ts: number;
+  action: string;
+  item_id: string;
+  label: string;
+  status: string;
+  paths: string[];
+  argv: string[];
+  freed: number;
+  restore: string | null;
+  plan_digest: string;
+  git_ref: string;
+  recycled: boolean | null;
+  message: string;
+}
+
+export type NavSection =
+  | "overview"
+  | "projects"
+  | "agent"
+  | "temp"
+  | "caches"
+  | "media"
+  | "worktrees"
+  | "browser"
+  | "journal"
+  | "settings";
+
+export type ColorSchemePref = "system" | "light" | "dark";

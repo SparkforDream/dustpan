@@ -10,6 +10,7 @@
 /desktop/src-tauri/gen/schemas/
 
 # Local runtime & probe artifacts
+.agentsweep/
 .agentsweep-webview/
 .dustpan-webview/
 /crates/fs/tmp/

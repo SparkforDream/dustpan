@@ -1,0 +1,20 @@
+[package]
+name = "agentsweep-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agentsweep"
+path = "src/main.rs"
+
+[dependencies]
+agentsweep-core = { workspace = true }
+agentsweep-fs = { workspace = true }
+agentsweep-index = { workspace = true }
+agentsweep-scan = { workspace = true }
+agentsweep-plan = { workspace = true }
+agentsweep-exec = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

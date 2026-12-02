@@ -1,0 +1,898 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  Bot,
+  Box,
+  Check,
+  Copy,
+  Film,
+  Folder,
+  FolderGit2,
+  GlobeLock,
+  History,
+  Layers,
+  LayoutDashboard,
+  Loader2,
+  Minus,
+  Moon,
+  RefreshCw,
+  RotateCcw,
+  Settings,
+  ShieldCheck,
+  Square,
+  Sun,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  getDefaultRoots,
+  isTauriRuntime,
+  loadJournal,
+  previewPlan,
+  runScan,
+  subscribeScanProgress,
+} from "./api/engine";
+import { EvidenceDrawer } from "./components/EvidenceDrawer";
+import { PlanExecuteModal } from "./components/PlanExecuteModal";
+import { ScanLaunchView } from "./components/ScanLaunchView";
+import { APP_NAME, PROTECTED_GUARDRAILS } from "./config/brand";
+import { PREVIEW_REPORT } from "./data/demoReport";
+import { useSmoothProgress } from "./hooks/useSmoothProgress";
+import { CategoryPage } from "./pages/CategoryPage";
+import { JournalPage } from "./pages/JournalPage";
+import { OverviewPage } from "./pages/OverviewPage";
+import { SettingsPage } from "./pages/SettingsPage";
+import type {
+  ColorSchemePref,
+  JournalEntry,
+  NavSection,
+  PlanPreview,
+  ReclaimItem,
+  Report,
+  ScanProgress,
+  ScanRequest,
+  Thing,
+} from "./types";
+import {
+  collectCoveredIds,
+  computeReportStats,
+  formatBytes,
+  isExecutableItem,
+  sectionForKind,
+  thingReclaimable,
+} from "./utils/format";
+
+const CATEGORY_META: Record<
+  Exclude<NavSection, "overview" | "journal" | "settings">,
+  { title: string; description: string; icon: typeof Box }
+> = {
+  projects: {
+    title: "项目缓存",
+    description: "沉睡项目的构建产物与依赖目录，源码与 .git 始终受保护；孤儿虚拟环境需手动确认。",
+    icon: Box,
+  },
+  agent: {
+    title: "Agent 数据",
+    description: "Claude Code、Codex、DSH 等工具的恢复快照与更新备份，会话与凭据自动隔离。",
+    icon: Bot,
+  },
+  temp: {
+    title: "临时文件",
+    description: "系统 Temp 下的精确重复副本、安装包与长期未访问文件，占用中文件自动跳过。",
+    icon: Trash2,
+  },
+  caches: {
+    title: "开发缓存",
+    description: "全局包管理器缓存与同卷 NTFS 硬链接共享核算，避免重复计重。",
+    icon: Layers,
+  },
+  media: {
+    title: "渲染与模型",
+    description: "AI 视频渲染中间帧（按成片帧数核验）与本地大模型权重，权重默认不预选。",
+    icon: Film,
+  },
+  worktrees: {
+    title: "Worktrees",
+    description: "孤立或已合并的 Git 工作树；含未提交改动时自动保存快照后清理。",
+    icon: FolderGit2,
+  },
+  browser: {
+    title: "浏览器",
+    description: "浏览器关闭时可清理历史记录白名单表，书签、密码、银行卡与 Cookie 永不触碰。",
+    icon: GlobeLock,
+  },
+};
+
+const NAV_CATEGORIES: Array<Exclude<NavSection, "overview" | "journal" | "settings">> = [
+  "projects",
+  "agent",
+  "temp",
+  "caches",
+  "media",
+  "worktrees",
+  "browser",
+];
+
+const DEFAULT_SCAN_REQ: ScanRequest = {
+  roots: ["D:\\projects"],
+  include_caches: true,
+  include_models: true,
+  include_frames: true,
+  include_browser: true,
+  include_worktrees: true,
+  include_temp: true,
+  include_agent_home: true,
+  combo_min_gain: 1_000_000_000,
+};
+
+function BrandMark() {
+  return (
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <defs>
+        <linearGradient id="lg-brand-bg" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#60a5fa" stopOpacity="0.95" />
+          <stop offset="100%" stopColor="#2563eb" stopOpacity="0.88" />
+        </linearGradient>
+        <linearGradient id="lg-brand-shine" x1="4" y1="3" x2="18" y2="17" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.65" />
+          <stop offset="100%" stopColor="#ffffff" stopOpacity="0.06" />
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="20" height="20" rx="6.5" fill="url(#lg-brand-bg)" />
+      <rect
+        x="2.5"
+        y="2.5"
+        width="19"
+        height="19"
+        rx="6"
+        stroke="url(#lg-brand-shine)"
+        strokeWidth="1"
+      />
+      <path
+        d="M7.5 14.5C7.5 11.4 9.6 8.5 12 7C14.4 8.5 16.5 11.4 16.5 14.5C16.5 16.4 14.5 17.6 12 17.6C9.5 17.6 7.5 16.4 7.5 14.5Z"
+        fill="#ffffff"
+        fillOpacity="0.92"
+      />
+      <path
+        d="M10.2 14.4C10.2 13.1 11 11.9 12 11.1C13 11.9 13.8 13.1 13.8 14.4"
+        stroke="#2563eb"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeOpacity="0.65"
+      />
+    </svg>
+  );
+}
+
+function getInitialTheme(): ColorSchemePref {
+  try {
+    const saved = localStorage.getItem("color-scheme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    /* ignore */
+  }
+  return "system";
+}
+
+function applyTheme(pref: ColorSchemePref) {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (meta) {
+    meta.content = pref === "system" ? "light dark" : pref;
+  }
+  try {
+    if (pref === "system") {
+      localStorage.removeItem("color-scheme");
+    } else {
+      localStorage.setItem("color-scheme", pref);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+export default function App() {
+  const nativeMode = isTauriRuntime();
+  const [theme, setTheme] = useState<ColorSchemePref>(getInitialTheme);
+  const [scanReq, setScanReq] = useState<ScanRequest>(DEFAULT_SCAN_REQ);
+  const [report, setReport] = useState<Report | null>(() =>
+    nativeMode ? null : PREVIEW_REPORT
+  );
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => {
+    if (nativeMode) return new Set<string>();
+    const s = new Set<string>();
+    for (const t of PREVIEW_REPORT.things) {
+      for (const it of t.items) {
+        if (it.preselected && isExecutableItem(it)) s.add(it.id);
+      }
+    }
+    return s;
+  });
+  const [section, setSection] = useState<NavSection>("overview");
+  const [inspected, setInspected] = useState<{ thing: Thing; item: ReclaimItem } | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanFinishing, setScanFinishing] = useState(false);
+  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
+  const smoothScanPct = useSmoothProgress(scanning, scanFinishing, scanProgress);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [journal, setJournal] = useState<JournalEntry[]>([]);
+  const [preview, setPreview] = useState<PlanPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [shieldOpen, setShieldOpen] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const shieldRef = useRef<HTMLDivElement>(null);
+
+  const handleThemeChange = useCallback((pref: ColorSchemePref) => {
+    setTheme(pref);
+    applyTheme(pref);
+  }, []);
+
+  const quickToggleTheme = () => {
+    if (theme === "system") {
+      const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+      handleThemeChange(prefersDark ? "light" : "dark");
+    } else {
+      handleThemeChange(theme === "dark" ? "light" : "dark");
+    }
+  };
+
+  useEffect(() => {
+    if (!nativeMode) return;
+    const win = getCurrentWindow();
+    let unlisten: (() => void) | undefined;
+    win.isMaximized().then(setIsMaximized).catch(() => {});
+    win
+      .onResized(() => {
+        win.isMaximized().then(setIsMaximized).catch(() => {});
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [nativeMode]);
+
+  useEffect(() => {
+    if (!shieldOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (shieldRef.current && !shieldRef.current.contains(e.target as Node)) {
+        setShieldOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShieldOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [shieldOpen]);
+
+  const selectPreselectedFromReport = useCallback((rep: Report) => {
+    const next = new Set<string>();
+    for (const t of rep.things) {
+      for (const it of t.items) {
+        if (it.preselected && isExecutableItem(it)) next.add(it.id);
+      }
+    }
+    setSelectedIds(next);
+  }, []);
+
+  const triggerScan = useCallback(
+    async (req: ScanRequest) => {
+      setScanning(true);
+      setScanFinishing(false);
+      setScanError(null);
+      setScanProgress({
+        stage: "init",
+        message: "准备扫描…",
+        done_steps: 0,
+        total_steps: 8,
+        start_pct: 0,
+        end_pct: 26,
+      });
+      try {
+        const rep = await runScan(req, (p) => setScanProgress(p));
+        setScanFinishing(true);
+        await new Promise((r) => setTimeout(r, 280));
+        setReport(rep);
+        selectPreselectedFromReport(rep);
+        setInspected(null);
+      } catch (e) {
+        setScanError(String(e));
+      } finally {
+        setScanning(false);
+        setScanFinishing(false);
+        setScanProgress(null);
+      }
+    },
+    [selectPreselectedFromReport]
+  );
+
+  const refreshJournal = useCallback(async () => {
+    try {
+      const entries = await loadJournal(80);
+      setJournal(entries);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    subscribeScanProgress((p) => setScanProgress(p)).then((fn) => {
+      unlisten = fn;
+    });
+    refreshJournal();
+    if (nativeMode) {
+      getDefaultRoots()
+        .then((roots) => {
+          if (roots.length > 0) {
+            setScanReq((prev) => ({ ...prev, roots }));
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      unlisten?.();
+    };
+  }, [nativeMode, refreshJournal]);
+
+  const stats = useMemo(
+    () =>
+      report
+        ? computeReportStats(report, selectedIds)
+        : {
+            totalReclaimable: 0,
+            preselectedBytes: 0,
+            userDecisionBytes: 0,
+            guideBytes: 0,
+            selectedBytes: 0,
+            selectedCount: 0,
+            sharedTrappedHintCount: 0,
+          },
+    [report, selectedIds]
+  );
+
+  const sectionBytes = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const k of NAV_CATEGORIES) map[k] = 0;
+    if (!report) return map;
+    const covered = collectCoveredIds(report);
+    for (const t of report.things) {
+      const sec = sectionForKind(t.kind);
+      map[sec] = (map[sec] || 0) + thingReclaimable(t, covered);
+    }
+    return map;
+  }, [report]);
+
+  const handleToggleItem = useCallback((item: ReclaimItem) => {
+    if (!isExecutableItem(item)) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(item.id)) {
+        next.delete(item.id);
+      } else {
+        next.add(item.id);
+        for (const cid of item.covers) {
+          next.delete(cid);
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleThing = useCallback(
+    (thing: Thing) => {
+      if (!report) return;
+      setSelectedIds((prev) => {
+        const covered = collectCoveredIds(report, prev);
+        const execItems = thing.items.filter(
+          (i) => isExecutableItem(i) && !covered.has(i.id)
+        );
+        const allOn = execItems.length > 0 && execItems.every((i) => prev.has(i.id));
+        const next = new Set(prev);
+        for (const it of execItems) {
+          if (allOn) {
+            next.delete(it.id);
+          } else {
+            next.add(it.id);
+            for (const cid of it.covers) next.delete(cid);
+          }
+        }
+        return next;
+      });
+    },
+    [report]
+  );
+
+  const handleOpenPreview = async () => {
+    if (selectedIds.size === 0) return;
+    setPreviewLoading(true);
+    setScanError(null);
+    try {
+      const p = await previewPlan(Array.from(selectedIds));
+      setPreview(p);
+    } catch (e) {
+      setScanError(String(e));
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleWindowMinimize = () => {
+    if (nativeMode) getCurrentWindow().minimize().catch(() => {});
+  };
+
+  const handleWindowMaximize = () => {
+    if (nativeMode) getCurrentWindow().toggleMaximize().catch(() => {});
+  };
+
+  const handleWindowClose = () => {
+    if (nativeMode) getCurrentWindow().close().catch(() => {});
+  };
+
+  const rootsSummary =
+    scanReq.roots.length <= 1
+      ? scanReq.roots[0] || "未选择目录"
+      : `${scanReq.roots[0]} +${scanReq.roots.length - 1}`;
+
+  return (
+    <div className="relative h-full w-full overflow-hidden select-none">
+      {/* 静谧微光背景 */}
+      <div className="ambient-backdrop" aria-hidden="true" />
+
+      {/* 一体化无边框主外壳 */}
+      <div className="relative z-10 flex flex-col h-full">
+        {/* 无边框液态玻璃顶栏 */}
+        <header
+          data-tauri-drag-region
+          className="relative glass-titlebar h-11 px-3.5 flex items-center justify-between gap-3 shrink-0"
+        >
+          {/* 左侧：品牌标识 + 扫描根胶囊 */}
+          <div className="flex items-center gap-3 min-w-0" data-tauri-drag-region>
+            <div className="flex items-center gap-2 shrink-0" data-tauri-drag-region>
+              <BrandMark />
+              <span
+                data-tauri-drag-region
+                className="text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]"
+              >
+                {APP_NAME}
+              </span>
+              {!nativeMode && (
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-[var(--glass-inset)] text-[var(--text-muted)]">
+                  Preview
+                </span>
+              )}
+            </div>
+
+            <span className="w-px h-3.5 bg-[var(--glass-hairline)] shrink-0" />
+
+            <button
+              type="button"
+              onClick={() => {
+                setSection("settings");
+                setInspected(null);
+              }}
+              title="配置扫描目录"
+              className="glass-pill px-2.5 py-1 rounded-full text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1.5 max-w-[260px] cursor-pointer"
+            >
+              <Folder className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+              <span className="mono truncate">{rootsSummary}</span>
+            </button>
+
+            {scanning && scanProgress && (
+              <div className="glass-pill px-2.5 py-1 rounded-full text-[11px] text-[var(--accent-blue)] flex items-center gap-1.5">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span className="truncate max-w-[180px]">
+                  {scanFinishing ? "整理结果…" : scanProgress.message}
+                </span>
+                <span className="num opacity-80">
+                  {scanFinishing && smoothScanPct >= 99.5
+                    ? 100
+                    : Math.min(96, Math.floor(smoothScanPct))}
+                  %
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* 右侧：克制动作按钮 + Windows 窗口控制 */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => triggerScan(scanReq)}
+              disabled={scanning}
+              title={report ? "重新扫描" : "开始扫描"}
+              className="glass-pill px-3 py-1 rounded-full text-[11.5px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+            >
+              <RefreshCw className={`w-3 h-3 ${scanning ? "animate-spin" : ""}`} />
+              <span>{scanning ? "扫描中" : report ? "重新扫描" : "开始扫描"}</span>
+            </button>
+
+            {/* 保护边界收纳浮层 */}
+            <div className="relative" ref={shieldRef}>
+              <button
+                type="button"
+                onClick={() => setShieldOpen((v) => !v)}
+                title="查看保护边界"
+                aria-label="查看保护边界"
+                aria-expanded={shieldOpen}
+                className={`glass-pill w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
+                  shieldOpen
+                    ? "glass-pill-active text-[var(--accent-green)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+              </button>
+
+              {shieldOpen && (
+                <div className="glass-floating absolute right-0 top-9 w-80 rounded-2xl p-4 z-50 animate-in space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent-green)]" />
+                      默认受保护范围
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShieldOpen(false)}
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="space-y-2">
+                    {PROTECTED_GUARDRAILS.map((g) => (
+                      <div
+                        key={g.title}
+                        className="rounded-xl px-3 py-2 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)]"
+                      >
+                        <div className="text-[11.5px] font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+                          <Check className="w-3 h-3 text-[var(--accent-green)] shrink-0" />
+                          <span>{g.title}</span>
+                        </div>
+                        <p className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-relaxed">
+                          {g.detail}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={quickToggleTheme}
+              title={theme === "dark" ? "切换浅色" : "切换深色"}
+              aria-label="切换深浅外观"
+              className="glass-pill w-7 h-7 rounded-full flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              {theme === "dark" ? (
+                <Sun className="w-3.5 h-3.5" />
+              ) : (
+                <Moon className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            {nativeMode && (
+              <>
+                <span className="w-px h-3.5 bg-[var(--glass-hairline)] mx-1" />
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={handleWindowMinimize}
+                    aria-label="最小化"
+                    className="win-ctrl-btn"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleWindowMaximize}
+                    aria-label={isMaximized ? "向下还原" : "最大化"}
+                    className="win-ctrl-btn"
+                  >
+                    {isMaximized ? (
+                      <Copy className="w-3 h-3" />
+                    ) : (
+                      <Square className="w-3 h-3" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleWindowClose}
+                    aria-label="关闭窗口"
+                    className="win-ctrl-btn win-ctrl-close"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* 重新扫描时的顶栏底部细液态进度光丝 */}
+          {scanning && report && (
+            <div className="pointer-events-none absolute bottom-0 inset-x-0 h-[2px] bg-transparent overflow-hidden">
+              <div
+                className="h-full progress-bar-fill"
+                style={{ width: `${Math.max(1.5, Math.min(100, smoothScanPct))}%` }}
+              />
+            </div>
+          )}
+        </header>
+
+        {/* 下方一体化主体：左侧通透侧栏 + 主画布 + 右侧滑出证据抽屉 */}
+        <div className="flex-1 min-h-0 flex">
+          <nav
+            aria-label="分类导航"
+            className="glass-sidebar w-[224px] shrink-0 px-2.5 py-3 flex flex-col justify-between overflow-y-auto scroller"
+          >
+            <div className="space-y-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setSection("overview");
+                  setInspected(null);
+                }}
+                className={`w-full px-3 py-2 rounded-xl text-[12.5px] flex items-center justify-between cursor-pointer transition-all ${
+                  section === "overview"
+                    ? "glass-pill-active text-[var(--accent-blue)] font-semibold"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--glass-inset)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <LayoutDashboard className="w-4 h-4" />
+                  <span>总览</span>
+                </span>
+                {report && (
+                  <span className="text-[11px] num text-[var(--text-muted)]">
+                    {formatBytes(stats.totalReclaimable)}
+                  </span>
+                )}
+              </button>
+
+              <div className="space-y-0.5">
+                <div className="px-3 pb-1 text-[10.5px] font-medium tracking-wide text-[var(--text-muted)]">
+                  空间分类
+                </div>
+                {NAV_CATEGORIES.map((sec) => {
+                  const meta = CATEGORY_META[sec];
+                  const Icon = meta.icon;
+                  const bytes = sectionBytes[sec] || 0;
+                  const active = section === sec;
+                  const empty = bytes === 0;
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => {
+                        setSection(sec);
+                        setInspected(null);
+                      }}
+                      className={`w-full px-3 py-1.5 rounded-xl text-[12.5px] flex items-center justify-between gap-2 cursor-pointer transition-all ${
+                        active
+                          ? "glass-pill-active text-[var(--accent-blue)] font-semibold"
+                          : empty
+                            ? "text-[var(--text-muted)] opacity-65 hover:opacity-100 hover:bg-[var(--glass-inset)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--glass-inset)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{meta.title}</span>
+                      </span>
+                      {bytes > 0 && (
+                        <span className="text-[11px] num shrink-0 opacity-85">
+                          {formatBytes(bytes)}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-0.5 pt-3 border-t border-[var(--glass-hairline)]">
+              <button
+                type="button"
+                onClick={() => {
+                  setSection("journal");
+                  setInspected(null);
+                  refreshJournal();
+                }}
+                className={`w-full px-3 py-1.5 rounded-xl text-[12.5px] flex items-center justify-between cursor-pointer transition-all ${
+                  section === "journal"
+                    ? "glass-pill-active text-[var(--accent-blue)] font-semibold"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--glass-inset)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <History className="w-3.5 h-3.5" />
+                  <span>清理记录</span>
+                </span>
+                {journal.length > 0 && (
+                  <span className="text-[11px] num text-[var(--text-muted)]">
+                    {journal.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSection("settings");
+                  setInspected(null);
+                }}
+                className={`w-full px-3 py-1.5 rounded-xl text-[12.5px] flex items-center gap-2.5 cursor-pointer transition-all ${
+                  section === "settings"
+                    ? "glass-pill-active text-[var(--accent-blue)] font-semibold"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--glass-inset)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>设置</span>
+              </button>
+            </div>
+          </nav>
+
+          {/* 主工作区 */}
+          <main className="relative flex-1 min-w-0 h-full flex flex-col">
+            <div className="flex-1 overflow-y-auto scroller px-7 py-6">
+              {section !== "journal" && section !== "settings" && !report && (
+                <ScanLaunchView
+                  scanReq={scanReq}
+                  onChangeScanReq={setScanReq}
+                  scanning={scanning}
+                  scanProgress={scanProgress}
+                  smoothPct={smoothScanPct}
+                  finishing={scanFinishing}
+                  onStartScan={() => triggerScan(scanReq)}
+                />
+              )}
+
+              {section === "overview" && report && (
+                <OverviewPage
+                  report={report}
+                  selectedIds={selectedIds}
+                  onNavigate={(s) => {
+                    setSection(s);
+                    setInspected(null);
+                  }}
+                  onStartPreview={handleOpenPreview}
+                />
+              )}
+
+              {section !== "overview" &&
+                section !== "journal" &&
+                section !== "settings" &&
+                report && (
+                  <CategoryPage
+                    section={section}
+                    title={CATEGORY_META[section].title}
+                    description={CATEGORY_META[section].description}
+                    report={report}
+                    selectedIds={selectedIds}
+                    activeItemId={inspected?.item.id ?? null}
+                    onToggleItem={handleToggleItem}
+                    onToggleThing={handleToggleThing}
+                    onInspect={(thing, item) => setInspected({ thing, item })}
+                  />
+                )}
+
+              {section === "journal" && (
+                <JournalPage entries={journal} onRefresh={refreshJournal} />
+              )}
+
+              {section === "settings" && (
+                <SettingsPage
+                  scanReq={scanReq}
+                  onChangeScanReq={setScanReq}
+                  theme={theme}
+                  onChangeTheme={handleThemeChange}
+                />
+              )}
+            </div>
+
+            {/* 悬浮居中液态透镜操作岛 */}
+            {stats.selectedCount > 0 && section !== "journal" && section !== "settings" && (
+              <div className="pointer-events-none absolute bottom-5 inset-x-0 flex justify-center px-6 z-20">
+                <div className="pointer-events-auto glass-floating rounded-full pl-5 pr-2 py-2 flex items-center gap-5 animate-in">
+                  <div className="flex items-center gap-2.5 text-xs">
+                    <span className="w-2 h-2 rounded-full bg-[var(--accent-blue)]" />
+                    <span className="text-[var(--text-secondary)]">
+                      已选 <strong className="text-[var(--text-primary)] num">{stats.selectedCount}</strong> 项
+                    </span>
+                    <span className="text-sm font-semibold text-[var(--text-primary)] num">
+                      {formatBytes(stats.selectedBytes)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => report && selectPreselectedFromReport(report)}
+                      title="恢复默认预选"
+                      className="glass-pill px-2.5 py-1.5 rounded-full text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>重置</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedIds(new Set())}
+                      className="glass-pill px-2.5 py-1.5 rounded-full text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      清空
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenPreview}
+                      disabled={previewLoading}
+                      className="glass-cta px-4 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {previewLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>预览清理</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {scanError && (
+              <div className="absolute top-4 right-6 glass-floating rounded-xl px-4 py-2.5 text-xs text-[var(--accent-rose)] border border-[var(--accent-rose-border)] z-30 flex items-center gap-3 animate-in">
+                <span>{scanError}</span>
+                <button
+                  type="button"
+                  onClick={() => setScanError(null)}
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </main>
+
+          {/* 右侧无缝悬浮证据抽屉 */}
+          {inspected && (
+            <div className="p-3 pl-0 shrink-0 h-full">
+              <EvidenceDrawer
+                thing={inspected.thing}
+                item={inspected.item}
+                onClose={() => setInspected(null)}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 预演与执行原生模态框 */}
+      <PlanExecuteModal
+        preview={preview}
+        onClose={() => setPreview(null)}
+        onCompleted={() => {
+          refreshJournal();
+          triggerScan(scanReq);
+        }}
+        onJumpJournal={() => {
+          setPreview(null);
+          setSection("journal");
+          setInspected(null);
+          refreshJournal();
+        }}
+      />
+    </div>
+  );
+}

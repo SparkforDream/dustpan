@@ -1,0 +1,15 @@
+[package]
+name = "agentsweep-exec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+agentsweep-core = { workspace = true }
+agentsweep-fs = { workspace = true }
+agentsweep-plan = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rusqlite = { version = "0.32", features = ["bundled"] }

@@ -1,0 +1,180 @@
+import { FolderPlus, Monitor, Moon, Sun, Terminal, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { pickDirectory } from "../api/engine";
+import type { ColorSchemePref, ScanRequest } from "../types";
+
+interface SettingsPageProps {
+  scanReq: ScanRequest;
+  onChangeScanReq: (next: ScanRequest) => void;
+  theme: ColorSchemePref;
+  onChangeTheme: (pref: ColorSchemePref) => void;
+}
+
+export function SettingsPage({
+  scanReq,
+  onChangeScanReq,
+  theme,
+  onChangeTheme,
+}: SettingsPageProps) {
+  const [rootInput, setRootInput] = useState("");
+
+  const addRoot = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean || scanReq.roots.includes(clean)) return;
+    onChangeScanReq({ ...scanReq, roots: [...scanReq.roots, clean] });
+    setRootInput("");
+  };
+
+  const handleBrowse = async () => {
+    const picked = await pickDirectory();
+    if (picked) addRoot(picked);
+  };
+
+  const toggleFlag = (key: keyof Omit<ScanRequest, "roots" | "combo_min_gain">) => {
+    onChangeScanReq({ ...scanReq, [key]: !scanReq[key] });
+  };
+
+  return (
+    <div className="space-y-5 pb-16 max-w-4xl mx-auto">
+      <div className="px-1">
+        <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
+          设置
+        </h1>
+        <p className="text-xs text-[var(--text-muted)] mt-1">
+          全部配置仅保存在本地。
+        </p>
+      </div>
+
+      {/* 外观主题 */}
+      <section className="glass-card rounded-2xl p-5 space-y-3">
+        <div className="text-sm font-semibold text-[var(--text-primary)]">外观</div>
+        <p className="text-xs text-[var(--text-muted)]">
+          默认跟随系统深浅色，也可手动固定。
+        </p>
+        <div className="grid grid-cols-3 gap-3 max-w-md">
+          {(
+            [
+              ["system", "跟随系统", Monitor],
+              ["light", "浅色液态", Sun],
+              ["dark", "深色液态", Moon],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => onChangeTheme(id)}
+              className={`glass-pill px-3.5 py-2.5 rounded-xl text-xs font-medium flex items-center justify-center gap-2 cursor-pointer ${
+                theme === id
+                  ? "glass-pill-active text-[var(--accent-blue)] font-semibold"
+                  : "text-[var(--text-secondary)]"
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* 扫描根目录 */}
+      <section className="glass-card rounded-2xl p-5 space-y-3">
+        <div className="text-sm font-semibold text-[var(--text-primary)]">项目与 Worktree 扫描根目录</div>
+        <div className="flex flex-wrap gap-2">
+          {scanReq.roots.map((r) => (
+            <span
+              key={r}
+              className="glass-pill px-3 py-1.5 rounded-full text-xs mono flex items-center gap-2 text-[var(--text-primary)]"
+            >
+              <span>{r}</span>
+              {scanReq.roots.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeScanReq({
+                      ...scanReq,
+                      roots: scanReq.roots.filter((x) => x !== r),
+                    })
+                  }
+                  aria-label={`移除 ${r}`}
+                  className="text-[var(--text-muted)] hover:text-[var(--accent-rose)] cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              )}
+            </span>
+          ))}
+        </div>
+        <div className="flex items-center gap-2 max-w-xl">
+          <input
+            type="text"
+            value={rootInput}
+            onChange={(e) => setRootInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && addRoot(rootInput)}
+            placeholder="输入目录路径，例如 E:\projects"
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] flex-1 outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => addRoot(rootInput)}
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+          >
+            添加
+          </button>
+          <button
+            type="button"
+            onClick={handleBrowse}
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--accent-blue)] flex items-center gap-1.5 cursor-pointer"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>浏览…</span>
+          </button>
+        </div>
+      </section>
+
+      {/* 扫描模块开关 */}
+      <section className="glass-card rounded-2xl p-5 space-y-3">
+        <div className="text-sm font-semibold text-[var(--text-primary)]">启用的扫描器模块</div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {(
+            [
+              ["include_agent_home", "Agent 数据目录 (.dsh / .claude / .codex)"],
+              ["include_temp", "系统 Temp 目录残留（重复产物与安装包）"],
+              ["include_caches", "全局开发缓存与 NTFS 硬链接共享记账"],
+              ["include_frames", "渲染帧序列（ffprobe + 内置 MP4 帧数核验）"],
+              ["include_models", "本地模型权重（Ollama / HuggingFace，永不预选）"],
+              ["include_worktrees", "Git Worktree 与已合并分支"],
+              ["include_browser", "浏览器痕迹（隐私用途，永不预选）"],
+            ] as const
+          ).map(([key, label]) => (
+            <label
+              key={key}
+              className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] flex items-center justify-between gap-3 cursor-pointer text-xs text-[var(--text-primary)]"
+            >
+              <span>{label}</span>
+              <input
+                type="checkbox"
+                checked={scanReq[key]}
+                onChange={() => toggleFlag(key)}
+                className="accent-[var(--accent-blue)] w-4 h-4 cursor-pointer"
+              />
+            </label>
+          ))}
+        </div>
+      </section>
+
+      {/* CLI 联动说明 */}
+      <section className="glass-card rounded-2xl p-5 space-y-2">
+        <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+          <Terminal className="w-4 h-4 text-[var(--accent-blue)]" />
+          <span>与命令行 agentsweep 共用同一 Rust 引擎</span>
+        </div>
+        <p className="text-xs text-[var(--text-muted)]">
+          编程 Agent 或自动化脚本可直接调用 CLI 获取结构化 JSON，先出计划再经你确认执行：
+        </p>
+        <pre className="mono text-xs p-3 rounded-xl bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] text-[var(--text-primary)] overflow-x-auto">
+          agentsweep.exe "D:\workspace" --caches --temp --json
+        </pre>
+      </section>
+    </div>
+  );
+}

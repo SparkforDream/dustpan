@@ -1,0 +1,224 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { PREVIEW_JOURNAL, PREVIEW_REPORT } from "../data/demoReport";
+import type {
+  JournalEntry,
+  Outcome,
+  PlanItemPreview,
+  PlanPreview,
+  Report,
+  ScanProgress,
+  ScanRequest,
+} from "../types";
+import { collectCoveredIds } from "../utils/format";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+let mockJournal: JournalEntry[] = [...PREVIEW_JOURNAL];
+let lastMockReport: Report = PREVIEW_REPORT;
+
+export async function subscribeScanProgress(
+  onProgress: (p: ScanProgress) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<ScanProgress>("scan:progress", (e) => onProgress(e.payload));
+}
+
+export async function subscribeExecProgress(
+  onProgress: (p: { index: number; total: number; outcome: Outcome }) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<{ index: number; total: number; outcome: Outcome }>("exec:progress", (e) =>
+    onProgress(e.payload)
+  );
+}
+
+export async function runScan(
+  req: ScanRequest,
+  onMockProgress?: (p: ScanProgress) => void
+): Promise<Report> {
+  if (isTauriRuntime()) {
+    return invoke<Report>("scan_workspace", { req });
+  }
+  const stages: Array<[string, number, number]> = [
+    ["扫描项目与虚拟环境…", 0, 32],
+    ["扫描开发缓存与硬链接共享…", 32, 68],
+    ["扫描系统临时文件…", 68, 86],
+    ["扫描 Agent 数据与浏览器历史…", 86, 100],
+  ];
+  for (let i = 0; i < stages.length; i++) {
+    const [message, start_pct, end_pct] = stages[i];
+    onMockProgress?.({
+      stage: `stage-${i}`,
+      message,
+      done_steps: i,
+      total_steps: stages.length,
+      start_pct,
+      end_pct,
+    });
+    await new Promise((r) => setTimeout(r, 320));
+  }
+  lastMockReport = { ...PREVIEW_REPORT, roots: req.roots.length ? req.roots : PREVIEW_REPORT.roots };
+  return lastMockReport;
+}
+
+export async function previewPlan(selectedIds: string[]): Promise<PlanPreview> {
+  if (isTauriRuntime()) {
+    return invoke<PlanPreview>("preview_plan", { selectedIds });
+  }
+  const sel = new Set(selectedIds);
+  const covered = collectCoveredIds(lastMockReport, sel);
+  const items: PlanItemPreview[] = [];
+  const dry_outcomes: Outcome[] = [];
+
+  for (const t of lastMockReport.things) {
+    for (const it of t.items) {
+      if (it.tier === "guide") continue;
+      const chosen = sel.has(it.id);
+      const isCov = covered.has(it.id);
+      if (!chosen && !isCov) continue;
+      const paths =
+        it.action.kind === "delete"
+          ? it.action.paths
+          : it.action.kind === "command"
+            ? it.action.targets
+            : it.action.kind === "erase"
+              ? [it.action.db]
+              : it.path
+                ? [it.path]
+                : [];
+      const argv =
+        it.action.kind === "command"
+          ? it.action.argv
+          : it.action.kind === "erase"
+            ? it.action.statements
+            : it.action.kind === "compound"
+              ? it.action.members
+              : [];
+      const members = it.action.kind === "compound" ? it.action.members : [];
+      items.push({
+        id: it.id,
+        label: it.label,
+        tier: it.tier === "lossless" ? 0 : it.tier === "regenerable" ? 1 : it.tier === "yours" ? 2 : 4,
+        estimate: it.estimate,
+        action_kind: it.action.kind,
+        paths,
+        argv,
+        members,
+        covered_by_combo: isCov,
+        restore: it.restore,
+      });
+      if (!isCov) {
+        dry_outcomes.push({
+          item_id: it.id,
+          label: it.label,
+          action: it.action.kind,
+          status: "done",
+          freed: 0,
+          message:
+            it.action.kind === "erase"
+              ? "预演：将按白名单清空 8 张历史表并执行 VACUUM"
+              : it.action.kind === "compound"
+                ? `预演：全员 ${members.length} 项预检通过，将合并释放共享硬链接`
+                : it.action.kind === "command"
+                  ? `预演：将运行 \`${argv.join(" ")}\``
+                  : `预演：路径安全闸通过，待处置 ${paths.length} 个目标`,
+        });
+      }
+    }
+  }
+
+  const total_estimate = items
+    .filter((x) => !x.covered_by_combo)
+    .reduce((a, x) => a + x.estimate, 0);
+
+  return {
+    digest: "a4d9f12c8e703b5a91ef442010c3e8b76a51c9028d1e7f442a1b6c9e03d712ab",
+    created_at: Math.floor(Date.now() / 1000),
+    max_age_hours: 24,
+    items,
+    dry_outcomes,
+    total_estimate,
+  };
+}
+
+export async function applyPlan(
+  digest: string,
+  planItems?: PlanItemPreview[],
+  onMockProgress?: (p: { index: number; total: number; outcome: Outcome }) => void
+): Promise<Outcome[]> {
+  if (isTauriRuntime()) {
+    return invoke<Outcome[]>("apply_plan", { digest });
+  }
+  const active = (planItems ?? []).filter((x) => !x.covered_by_combo);
+  const results: Outcome[] = [];
+  for (let i = 0; i < active.length; i++) {
+    const it = active[i];
+    await new Promise((r) => setTimeout(r, 240));
+    const out: Outcome = {
+      item_id: it.id,
+      label: it.label,
+      action: it.action_kind,
+      status: "done",
+      freed: it.estimate,
+      recycled: it.action_kind === "delete" ? true : null,
+      message:
+        it.action_kind === "delete"
+          ? "预览模拟：已移入回收站"
+          : it.action_kind === "erase"
+            ? "预览模拟：已清空白名单表并 VACUUM"
+            : "预览模拟：清理完成",
+    };
+    results.push(out);
+    onMockProgress?.({ index: i + 1, total: active.length, outcome: out });
+    mockJournal.unshift({
+      ts: Math.floor(Date.now() / 1000),
+      action: it.action_kind,
+      item_id: it.id,
+      label: it.label,
+      status: "done",
+      paths: it.paths,
+      argv: it.argv,
+      freed: it.estimate,
+      restore: it.restore,
+      plan_digest: digest.slice(0, 16),
+      git_ref: "",
+      recycled: out.recycled ?? null,
+      message: out.message,
+    });
+  }
+  return results;
+}
+
+export async function loadJournal(limit = 50): Promise<JournalEntry[]> {
+  if (isTauriRuntime()) {
+    return invoke<JournalEntry[]>("get_journal", { limit });
+  }
+  return mockJournal.slice(0, limit);
+}
+
+export async function openInExplorer(path: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_in_explorer", { path });
+  }
+}
+
+export async function getDefaultRoots(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>("default_roots");
+  }
+  return ["D:\\projects"];
+}
+
+export async function pickDirectory(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>("pick_directory");
+  }
+  return null;
+}

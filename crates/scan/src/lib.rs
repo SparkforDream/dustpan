@@ -1,0 +1,505 @@
+//! 扫描：发现项目、识别产物、算清能腾出多少。
+//!
+//! 这一层的核心不是"找文件"，是**给每个结论配证据**。报告里每一项都必须能回答
+//! 「凭什么认为它可以删」——`reason` 是给人看的原文，不是套话。
+//!
+//! ## 预选的三个条件
+//!
+//! ```text
+//! preselected = strong && sleeping && no_recent_warning && estimate >= 1MB
+//! ```
+//!
+//! - `strong`：规则有强判据（`inner` 命中 + 锁文件存在），不是光靠目录名
+//! - `sleeping`：30 天没人动过
+//! - 没有近期改动警告：7 天内写过的不预选
+//! - 至少 1 MB：几百 KB 的目录删了没意义，只会污染清单
+//!
+//! ## 为什么量产物必须传空 stop_names
+//!
+//! `node_modules` 里可能有 `.git` 子目录（依赖里带了 git 仓库信息）。
+//! 用全局 STOP_NAMES 遍历会把那些子树剪掉，273 MB 只量到 4.7 MB。
+
+pub mod rules;
+
+use std::collections::{HashMap, HashSet};
+
+mod agenthome;
+mod browser;
+mod caches;
+mod combo;
+mod frames;
+mod models;
+mod tempdir;
+mod worktrees;
+
+pub use agenthome::{parse_timestamp_name, scan_agent_home};
+pub use browser::scan_browser;
+pub use caches::scan_global_caches;
+pub use combo::{
+    MIN_ORPHAN_VENV_BYTES, is_venv_dir, refine_shared_things, scan_orphan_venvs,
+    venv_restore_hint,
+};
+pub use frames::scan_frames;
+pub use models::scan_models;
+pub use tempdir::{default_temp_dir, scan_temp_dir};
+pub use worktrees::{Class, classify_branch, scan_worktrees};
+
+use agentsweep_core::{
+    Action, Confidence, ReclaimItem, Report, Thing, ThingKind, Tier,
+};
+use agentsweep_fs::{self as wfs, WalkOptions};
+
+use crate::rules::{ArtifactRule, Ecosystem, detect_project, detect_restore, rules_by_dir};
+
+/// 7 天内有写入算"近期改动"。
+pub const RECENT_SECONDS: f64 = 7.0 * 86400.0;
+/// 30 天没动过算"沉睡"。
+pub const SLEEP_DAYS: f64 = 30.0;
+/// 小于这个体积不列出来——列了只是噪音。
+pub const MIN_LIST_BYTES: u64 = 1_000_000;
+/// 项目里可回收总量小于这个就不列。
+pub const MIN_PROJECT_RECLAIM: u64 = 5_000_000;
+/// 共享记账的参与门槛。
+///
+/// `collect_files` 要为每个文件多开一次句柄问 inode，实测 137k 文件要 27 秒。
+/// 所以只让够大的项参与。
+pub const SHARED_MIN_BYTES: u64 = 50_000_000;
+/// 组合项要比分开删多腾出这么多才值得单列。
+pub const COMBO_MIN_GAIN: u64 = 1_000_000_000;
+
+/// 扫描配置。
+#[derive(Debug, Clone)]
+pub struct ScanConfig {
+    pub roots: Vec<String>,
+    /// 当前时间（Unix 秒）。测试可注入。
+    pub now: f64,
+    /// 遍历单个子树的条目上限。
+    pub budget: Option<u64>,
+    /// 共享记账的参与门槛，测试可调小。
+    pub shared_min_bytes: u64,
+    /// 组合项增益门槛，测试可调小。
+    pub combo_min_gain: u64,
+    /// 项目里可回收量的列出门槛，测试可调小。
+    pub min_project_reclaim: u64,
+    /// 孤儿虚拟环境最小列出体积，测试可调小。
+    pub min_orphan_venv_bytes: u64,
+    /// 纳入全局开发缓存。
+    pub include_caches: bool,
+    /// 纳入本地模型。
+    pub include_models: bool,
+    /// 纳入渲染帧。
+    pub include_frames: bool,
+    /// 纳入浏览器痕迹。
+    pub include_browser: bool,
+    /// 纳入 git worktree。
+    pub include_worktrees: bool,
+    /// 纳入系统 Temp 目录残留。
+    pub include_temp: bool,
+    /// 自定义 Temp 目录路径（测试注入用，`None` 用系统默认）。
+    pub temp_dir: Option<String>,
+    /// Temp 条目最小列出体积，测试可调小。
+    pub min_temp_bytes: u64,
+    /// 渲染帧候选目录图片字节门槛，测试可调小。
+    pub min_frame_image_bytes: u64,
+    /// 渲染帧序列最小体积门槛，测试可调小。
+    pub min_frame_sequence_bytes: u64,
+    /// 只扫 agent 数据目录。
+    pub agent_home: bool,
+}
+
+impl ScanConfig {
+    #[must_use]
+    pub fn new(roots: Vec<String>) -> Self {
+        Self {
+            roots,
+            now: wfs::now(),
+            budget: Some(400_000),
+            shared_min_bytes: SHARED_MIN_BYTES,
+            combo_min_gain: COMBO_MIN_GAIN,
+            min_project_reclaim: MIN_PROJECT_RECLAIM,
+            min_orphan_venv_bytes: MIN_ORPHAN_VENV_BYTES,
+            include_caches: false,
+            include_models: false,
+            include_frames: false,
+            include_browser: false,
+            include_worktrees: false,
+            include_temp: false,
+            temp_dir: None,
+            min_temp_bytes: MIN_LIST_BYTES,
+            min_frame_image_bytes: frames::MIN_IMAGE_BYTES,
+            min_frame_sequence_bytes: frames::MIN_SEQUENCE_BYTES,
+            agent_home: false,
+        }
+    }
+}
+
+/// 一个项目目录。
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub path: String,
+    /// 命中的项目标记文件。
+    pub markers: Vec<String>,
+    /// 从锁文件推出的恢复命令。
+    pub restore: Option<&'static str>,
+    /// 认出的产物。
+    pub artifacts: Vec<Artifact>,
+}
+
+/// 一个识别出的产物目录。
+#[derive(Debug, Clone)]
+pub struct Artifact {
+    pub path: String,
+    pub rule: &'static ArtifactRule,
+    pub bytes: u64,
+    pub newest: Option<f64>,
+    /// 判据强度：`inner` 命中 + 有锁文件才算强。
+    pub strong: bool,
+    pub restore: Option<String>,
+    /// 硬链接记账后修正的"实际能腾出"。
+    ///
+    /// `None` 表示还没记账，或这个产物没有共享数据——两种情况的处理不同：
+    /// 前者说明还没算，用 `bytes`；后者说明算过了确实没共享，也用 `bytes`。
+    /// 用 `Some(0)` 区分不了这两种，所以用 `Option` 保持语义清楚。
+    pub own_estimate: Option<u64>,
+    /// 被别处持有、删了也腾不出来的字节。
+    pub trapped: u64,
+}
+
+/// 项目扫描结果。
+#[derive(Debug, Default)]
+pub struct ProjectScan {
+    pub things: Vec<Thing>,
+    pub projects: Vec<Project>,
+    pub scanned_dirs: u64,
+    pub scanned_files: u64,
+}
+
+/// 扫这些根下的项目。
+#[must_use]
+pub fn scan_projects(cfg: &ScanConfig) -> ProjectScan {
+    let mut out = scan_projects_raw(cfg);
+    // 独立调用 scan_projects 时也在项目产物间做共享记账
+    refine_shared_things(&mut out.things, cfg);
+    out.things
+        .sort_by_key(|x| std::cmp::Reverse(x.reclaimable()));
+    out
+}
+
+fn scan_projects_raw(cfg: &ScanConfig) -> ProjectScan {
+    let mut out = ProjectScan::default();
+    let by_dir = rules_by_dir();
+
+    for root in &cfg.roots {
+        if !wfs::is_dir(root) {
+            continue;
+        }
+        let mut stack: Vec<String> = vec![root.clone()];
+        let mut visited: HashSet<String> = HashSet::new();
+
+        while let Some(dir) = stack.pop() {
+            let key = dir.to_lowercase();
+            if !visited.insert(key) {
+                continue;
+            }
+            out.scanned_dirs += 1;
+            let children = wfs::dir_children(&dir);
+            let markers = detect_project(&children);
+
+            if markers.is_empty() {
+                // 不是项目：继续往下找，但跳过明显的产物目录
+                for name in &children {
+                    let child = join(&dir, name);
+                    if wfs::is_reparse_point(&child) {
+                        continue;
+                    }
+                    if !wfs::is_dir(&child) {
+                        continue;
+                    }
+                    // 产物目录里不会再套项目，进去只是白扫
+                    if by_dir.contains_key(name.as_str()) {
+                        continue;
+                    }
+                    if name.starts_with('.') && name != ".git" {
+                        continue;
+                    }
+                    stack.push(child);
+                }
+                continue;
+            }
+
+            let project = scan_one_project(&dir, &children, &markers, cfg, &by_dir);
+            out.scanned_files += project.artifacts.len() as u64;
+            out.projects.push(project);
+        }
+    }
+
+    for project in &out.projects {
+        if let Some(thing) = project_to_thing(project, cfg) {
+            out.things.push(thing);
+        }
+    }
+    out
+}
+
+fn scan_one_project(
+    dir: &str,
+    children: &[String],
+    markers: &[(String, Ecosystem)],
+    cfg: &ScanConfig,
+    by_dir: &HashMap<&'static str, Vec<&'static ArtifactRule>>,
+) -> Project {
+    let restore = detect_restore(children);
+    let has_lockfile = restore.is_some();
+    let mut artifacts = Vec::new();
+
+    for name in children {
+        let candidates = match by_dir.get(name.as_str()) {
+            Some(c) => c,
+            None => continue,
+        };
+        let full = join(dir, name);
+        if !wfs::is_dir(&full) || wfs::is_reparse_point(&full) {
+            continue;
+        }
+        // 哪个规则能认领这个目录。
+        //
+        // 判据分两种，缺一不可：
+        // - `inner`：产物目录**里面**要有这个东西（`.venv/pyvenv.cfg`）
+        // - `parent_marker`：项目根（也就是当前 dir）里要有这个文件
+        //   （`target` 旁边得有 `Cargo.toml`）
+        //
+        // 只查 inner 会漏掉 target 这类「判据在父目录」的产物；
+        // 只查 parent_marker 会让同一个项目里的 `build` 被 Maven 和 CMake 抢。
+        let mut matched: Option<&'static ArtifactRule> = None;
+        for rule in candidates {
+            if !rule.inner.is_empty()
+                && wfs::file_info(&join(&full, rule.inner)).is_none()
+            {
+                continue;
+            }
+            if !rule.parent_marker.is_empty()
+                && !rules::parent_has(rule.parent_marker, children)
+            {
+                continue;
+            }
+            matched = Some(rule);
+            break;
+        }
+        let Some(rule) = matched else {
+            continue;
+        };
+
+        // 量产物：**必须传空 stop_names**，否则内部有 .git 会被截断
+        let opts = WalkOptions {
+            stop_names: HashSet::new(),
+            budget: cfg.budget,
+            ..Default::default()
+        };
+        let (res, _) = wfs::walk_tree(&full, &opts);
+        if res.bytes < MIN_LIST_BYTES {
+            continue;
+        }
+
+        artifacts.push(Artifact {
+            path: full,
+            rule,
+            bytes: res.bytes,
+            newest: res.newest,
+            // 强判据：规则本身高置信，且有锁文件能给出恢复方式
+            strong: rule.high && has_lockfile,
+            restore: restore.map(str::to_string),
+            own_estimate: None,
+            trapped: 0,
+        });
+    }
+
+    artifacts.sort_by_key(|x| std::cmp::Reverse(x.bytes));
+    Project {
+        path: dir.to_string(),
+        markers: markers.iter().map(|(m, _)| m.clone()).collect(),
+        restore,
+        artifacts,
+    }
+}
+
+fn project_to_thing(project: &Project, cfg: &ScanConfig) -> Option<Thing> {
+    let mut items: Vec<ReclaimItem> = Vec::new();
+    let mut newest_overall: Option<f64> = None;
+
+    for art in &project.artifacts {
+        let recent = art.newest.is_some_and(|t| cfg.now - t < RECENT_SECONDS);
+        if art.newest > newest_overall {
+            newest_overall = art.newest;
+        }
+
+        // 记账算过了就用修正值，没算过用目录占用
+        let estimate = art.own_estimate.unwrap_or(art.bytes);
+
+        let mut item = ReclaimItem {
+            id: format!("art:{}", art.path),
+            label: art.rule.label.to_string(),
+            tier: Tier::Regenerable,
+            bytes: art.bytes,
+            estimate,
+            estimate_is_lower_bound: art.own_estimate.is_some(),
+            path: Some(art.path.clone()),
+            action: Action::Delete {
+                paths: vec![art.path.clone()],
+            },
+            restore: art.restore.clone(),
+            reason: reason_for(art),
+            preselected: false,
+            confidence: if art.strong {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            },
+            rule_id: art.rule.id.to_string(),
+            warnings: Vec::new(),
+            covers: Vec::new(),
+        };
+
+        if art.trapped > 0 {
+            item.warnings.push(format!(
+                "另有 {} 是硬链接，和别处共享，单删这一项腾不出来",
+                agentsweep_core::human(art.trapped)
+            ));
+        }
+        if recent {
+            item.warnings
+                .push("7 天内有写入，所以不预选".to_string());
+        }
+        if !art.strong {
+            item.warnings.push(
+                "没找到锁文件，恢复命令不确定，所以不预选".to_string(),
+            );
+        }
+        if art.rule.high && !art.strong {
+            if let Some(hint) = rules::ecosystem_hint(art.rule.ecosystem) {
+                item.warnings
+                    .push(format!("没有锁文件；一般用 `{hint}` 重建"));
+            }
+        }
+        // 硬链接陷阱到顶时即使预选也没意义：删了腾不出字节
+        item.preselected = art.strong
+            && !recent
+            && item.estimate >= MIN_LIST_BYTES
+            && item.estimate > 0;
+
+        items.push(item);
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+    let total: u64 = items.iter().map(|i| i.estimate).sum();
+    if total < cfg.min_project_reclaim {
+        return None;
+    }
+
+    let age_days = newest_overall.map(|t| ((cfg.now - t) / 86400.0).max(0.0));
+    Some(Thing {
+        id: format!("project:{}", project.path),
+        kind: ThingKind::Project,
+        title: basename(&project.path),
+        path: project.path.clone(),
+        bytes: items.iter().map(|i| i.bytes).sum(),
+        last_active: None,
+        activity_source: "文件改动".to_string(),
+        age_days,
+        detail: Some(format!("{} 个产物", items.len())),
+        markers: project.markers.clone(),
+        items,
+    })
+}
+
+fn reason_for(art: &Artifact) -> String {
+    let mut parts = vec![format!(
+        "{}（生态：{:?}）",
+        art.rule.label, art.rule.ecosystem
+    )];
+    match &art.restore {
+        Some(cmd) => parts.push(format!("恢复：{cmd}")),
+        None => parts.push("没有锁文件，恢复命令不确定".to_string()),
+    }
+    parts.join("；")
+}
+
+pub(crate) fn join(dir: &str, name: &str) -> String {
+    let sep = if dir.ends_with('\\') || dir.ends_with('/') {
+        ""
+    } else {
+        "\\"
+    };
+    format!("{dir}{sep}{name}")
+}
+
+pub(crate) fn basename(path: &str) -> String {
+    path.trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_string()
+}
+
+/// 顶层入口。
+#[must_use]
+pub fn scan(cfg: &ScanConfig) -> Report {
+    let started = cfg.now;
+    let mut report = Report::new(cfg.roots.clone(), format!("@{started}"));
+
+    // 只扫 agent 数据目录时，项目与孤儿 venv 扫描不参与
+    if !cfg.agent_home {
+        let result = scan_projects_raw(cfg);
+        report.things = result.things;
+        report.scanned_dirs = result.scanned_dirs;
+        report.scanned_files = result.scanned_files;
+        report.things.extend(scan_orphan_venvs(cfg));
+    }
+
+    if cfg.include_caches {
+        let (things, issues) = scan_global_caches(cfg);
+        report.things.extend(things);
+        report.issues.extend(issues);
+    }
+
+    // 跨项目、孤儿 venv 与全局缓存做统一硬链接共享记账，并生成组合项
+    if !cfg.agent_home {
+        refine_shared_things(&mut report.things, cfg);
+    }
+    if cfg.include_models {
+        let (things, issues) = scan_models(cfg);
+        report.things.extend(things);
+        report.issues.extend(issues);
+    }
+    if cfg.include_frames {
+        let (things, issues) = scan_frames(cfg);
+        report.things.extend(things);
+        report.issues.extend(issues);
+    }
+    if cfg.include_browser {
+        let (things, issues) = scan_browser(cfg);
+        report.things.extend(things);
+        report.issues.extend(issues);
+    }
+    if cfg.include_worktrees {
+        let (things, issues) = scan_worktrees(cfg);
+        report.things.extend(things);
+        report.issues.extend(issues);
+    }
+    if cfg.include_temp {
+        let (things, issues) = scan_temp_dir(cfg);
+        report.things.extend(things);
+        report.issues.extend(issues);
+    }
+    if cfg.agent_home {
+        let (things, issues) = scan_agent_home(cfg);
+        report.things.extend(things);
+        report.issues.extend(issues);
+    }
+
+    report
+        .things
+        .sort_by_key(|x| std::cmp::Reverse(x.reclaimable()));
+    report
+}
