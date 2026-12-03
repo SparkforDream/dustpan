@@ -17,6 +17,7 @@
   <img src="https://img.shields.io/badge/Core-Rust-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust Core" />
   <img src="https://img.shields.io/badge/Desktop-Tauri%20v2-24c8db?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" /></a>
+  <a href="https://space.bilibili.com/178820690"><img src="https://img.shields.io/badge/Bilibili-Profile-FB7299?style=flat-square&logo=bilibili&logoColor=white" alt="Bilibili" /></a>
 </p>
 
 <p>
@@ -198,6 +199,10 @@ cargo test --workspace --lib --bins --test scan_tests
 ## Releases
 
 - **[`v0.1.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.1.0)**: Initial public release with all 8 semantic scanners, frameless Liquid Glass desktop app, CLI binary, and Windows NSIS one-click installer.
+
+## Author
+
+For demo videos, dev updates, and more tools, visit the author's [Bilibili channel](https://space.bilibili.com/178820690).
 
 ## License
 

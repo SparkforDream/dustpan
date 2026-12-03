@@ -17,6 +17,7 @@
   <img src="https://img.shields.io/badge/Core-Rust-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust Core" />
   <img src="https://img.shields.io/badge/Desktop-Tauri%20v2-24c8db?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" /></a>
+  <a href="https://space.bilibili.com/178820690"><img src="https://img.shields.io/badge/Bilibili-%E4%B8%BB%E9%A1%B5-FB7299?style=flat-square&logo=bilibili&logoColor=white" alt="Bilibili" /></a>
 </p>
 
 <p>
@@ -199,6 +200,10 @@ cargo test --workspace --lib --bins --test scan_tests
 ## 版本记录
 
 - **[`v0.1.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.1.0)**：首个公开发行版，包含 8 大语义扫描与执行引擎、无边框 Liquid Glass 桌面端、CLI 工具及 Windows NSIS 一键安装程序。
+
+## 作者与交流
+
+更多演示视频、开发动态与效率工具分享，欢迎访问作者的 [B 站个人主页](https://space.bilibili.com/178820690)。
 
 ## License
 
