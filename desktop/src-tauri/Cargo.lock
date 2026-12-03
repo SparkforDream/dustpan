@@ -37,23 +37,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentsweep-gui"
-version = "0.1.0"
-dependencies = [
- "agentsweep-core",
- "agentsweep-exec",
- "agentsweep-fs",
- "agentsweep-plan",
- "agentsweep-scan",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tokio",
-]
-
-[[package]]
 name = "agentsweep-index"
 version = "0.1.0"
 dependencies = [
@@ -762,6 +745,23 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "dustpan"
+version = "0.1.0"
+dependencies = [
+ "agentsweep-core",
+ "agentsweep-exec",
+ "agentsweep-fs",
+ "agentsweep-plan",
+ "agentsweep-scan",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tokio",
+]
 
 [[package]]
 name = "dyn-clone"

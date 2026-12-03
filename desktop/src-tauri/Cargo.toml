@@ -1,12 +1,12 @@
 [workspace]
 
 [package]
-name = "agentsweep-gui"
+name = "dustpan"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "AgentSweep Windows Liquid Glass 桌面净化工作台"
+description = "Dustpan — Windows AI & developer disk cleaner"
 
 [features]
 default = ["custom-protocol"]
