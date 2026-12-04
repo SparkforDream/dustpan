@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Core-Rust-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust Core" />
   <img src="https://img.shields.io/badge/Desktop-Tauri%20v2-24c8db?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" />
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0 License" /></a>
   <a href="https://space.bilibili.com/178820690"><img src="https://img.shields.io/badge/Bilibili-Profile-FB7299?style=flat-square&logo=bilibili&logoColor=white" alt="Bilibili" /></a>
 </p>
 
@@ -207,4 +207,4 @@ For demo videos, dev updates, and more tools, visit the author's [Bilibili chann
 
 ## License
 
-[MIT](./LICENSE)
+[GNU AGPL-3.0](./LICENSE)
