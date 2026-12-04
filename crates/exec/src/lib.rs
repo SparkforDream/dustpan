@@ -618,56 +618,95 @@ fn run_compound(
 }
 
 fn run_delete(item: &PlanItem, dry_run: bool) -> Outcome {
+    if dry_run {
+        let mut total = 0u64;
+        let mut details: Vec<String> = Vec::new();
+        for p in &item.paths {
+            let size = wfs::quick_size(p, Some(400_000));
+            total += size;
+            details.push(format!("将移入回收站：{p}（{size} 字节）"));
+        }
+        let summary = format!("预演，未改动磁盘（{} 项）", item.paths.len());
+        let mut out = Outcome::done(item, total, summary).with_detail(details.join("\n"));
+        if let Some(r) = &item.restore {
+            out.detail.push_str(&format!("\n恢复：{r}"));
+        }
+        return out;
+    }
+
+    let sizes: Vec<u64> = item
+        .paths
+        .iter()
+        .map(|p| wfs::quick_size(p, Some(400_000)))
+        .collect();
+
     let mut total = 0u64;
     let mut details: Vec<String> = Vec::new();
     let mut recycled = 0usize;
     let mut permanent = 0usize;
-    let mut last_recycled: Option<bool> = None;
+    let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
 
-    for p in &item.paths {
-        let size = wfs::quick_size(p, Some(400_000));
-        if dry_run {
-            total += size;
-            details.push(format!("将移入回收站：{p}（{size} 字节）"));
-            continue;
-        }
-        match shell::move_to_trash(p) {
+    let results = shell::move_batch_to_trash(&item.paths);
+    for (entry, size) in results.into_iter().zip(sizes) {
+        match entry.outcome {
             Ok(outcome) => {
                 total += size;
                 match outcome {
                     shell::TrashOutcome::Recycled => {
                         recycled += 1;
-                        details.push(format!("{p}（{size} 字节）：{}", outcome.describe()));
+                        if details.len() < 30 {
+                            details.push(format!(
+                                "{}（{size} 字节）：{}",
+                                entry.path,
+                                outcome.describe()
+                            ));
+                        }
                     }
                     shell::TrashOutcome::PermanentlyDeleted => {
                         permanent += 1;
-                        details.push(format!("{p}（{size} 字节）：{}", outcome.describe()));
+                        if details.len() < 30 {
+                            details.push(format!(
+                                "{}（{size} 字节）：{}",
+                                entry.path,
+                                outcome.describe()
+                            ));
+                        }
                     }
                 }
-                // 任一路径被永久删除就不敢说"都进了回收站"，
-                // 撤销线索宁可保守
-                last_recycled = Some(outcome == shell::TrashOutcome::Recycled);
             }
-            Err(e) => {
-                return Outcome::failed(item, format!("{p}: {e}")).with_detail(details.join("\n"))
+            Err(err) => {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(format!("{}: {err}", entry.path));
+                }
+                if details.len() < 30 {
+                    details.push(format!("{}：失败（{err}）", entry.path));
+                }
             }
         }
     }
 
-    // **汇总行必须跟明细一致。** 早期版本无论真相如何都写"已移入回收站"，
-    // 而明细里写着"已永久删除"——这种自相矛盾比不报告更坏。
-    let summary = if dry_run {
-        format!("预演，未改动磁盘（{} 项）", item.paths.len())
-    } else if permanent == 0 {
+    let succeeded = recycled + permanent;
+    if succeeded == 0 {
+        let msg = first_error.unwrap_or_else(|| "未能删除任何目标".to_string());
+        return Outcome::failed(item, msg).with_detail(details.join("\n"));
+    }
+
+    // **汇总行必须跟明细一致。**
+    let mut summary = if permanent == 0 {
         format!("已移入回收站（{recycled} 项，可以还原）")
     } else if recycled == 0 {
         format!("已永久删除 {permanent} 项，无法还原")
     } else {
         format!("{recycled} 项进了回收站，{permanent} 项被永久删除")
     };
+    if failed > 0 {
+        summary.push_str(&format!("；另有 {failed} 项未删除（可能被进程占用）"));
+    }
 
     let mut out = Outcome::done(item, total, summary).with_detail(details.join("\n"));
-    out.recycled = if dry_run { None } else { last_recycled };
+    out.recycled = Some(permanent == 0);
     if let Some(r) = &item.restore {
         out.detail.push_str(&format!("\n恢复：{r}"));
     }
