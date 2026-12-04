@@ -744,7 +744,46 @@ fn run_command(item: &PlanItem, dry_run: bool) -> Outcome {
             )
             .with_detail(out)
         }
-        Err(e) => Outcome::failed(item, format!("命令失败：{e}")),
+        Err(e) => {
+            let after: u64 = item
+                .paths
+                .iter()
+                .map(|p| wfs::quick_size(p, Some(400_000)))
+                .sum();
+            let freed = before.saturating_sub(after);
+            let err_text = e.to_string();
+            let looks_locked = err_text.contains("WinError 5")
+                || err_text.contains("WinError 32")
+                || err_text.contains("拒绝访问")
+                || err_text.contains("Access is denied")
+                || err_text.contains("正在使用");
+
+            if freed > 0 {
+                let note = if looks_locked {
+                    "已跳过少量被占用或只读文件"
+                } else {
+                    "部分条目未完全清除，详见日志"
+                };
+                Outcome::done(
+                    item,
+                    freed,
+                    format!(
+                        "已运行 `{}`，腾出 {freed} 字节（{note}）",
+                        item.argv.join(" ")
+                    ),
+                )
+                .with_detail(err_text)
+            } else if looks_locked {
+                Outcome::failed(
+                    item,
+                    format!(
+                        "命令被占用或拒绝访问（请关闭相关程序或确认安全软件未拦截）：{err_text}"
+                    ),
+                )
+            } else {
+                Outcome::failed(item, format!("命令失败：{err_text}"))
+            }
+        }
     }
 }
 

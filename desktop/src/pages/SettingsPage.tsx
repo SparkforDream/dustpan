@@ -1,13 +1,33 @@
-import { FolderPlus, Monitor, Moon, Sun, Terminal, Trash2 } from "lucide-react";
+import {
+  CheckCircle2,
+  ExternalLink,
+  EyeOff,
+  FolderPlus,
+  Loader2,
+  Monitor,
+  Moon,
+  RefreshCw,
+  ShieldAlert,
+  Sun,
+  Terminal,
+  Trash2,
+  UserCheck,
+} from "lucide-react";
 import { useState } from "react";
-import { pickDirectory } from "../api/engine";
-import type { ColorSchemePref, ScanRequest } from "../types";
+import { checkLatestRelease, openExternalUrl, pickDirectory } from "../api/engine";
+import type {
+  ColorSchemePref,
+  ReleaseCheckResult,
+  RuntimeInfo,
+  ScanRequest,
+} from "../types";
 
 interface SettingsPageProps {
   scanReq: ScanRequest;
   onChangeScanReq: (next: ScanRequest) => void;
   theme: ColorSchemePref;
   onChangeTheme: (pref: ColorSchemePref) => void;
+  runtimeInfo: RuntimeInfo | null;
 }
 
 export function SettingsPage({
@@ -15,8 +35,13 @@ export function SettingsPage({
   onChangeScanReq,
   theme,
   onChangeTheme,
+  runtimeInfo,
 }: SettingsPageProps) {
   const [rootInput, setRootInput] = useState("");
+  const [excludeInput, setExcludeInput] = useState("");
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<ReleaseCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const addRoot = (raw: string) => {
     const clean = raw.trim();
@@ -30,7 +55,47 @@ export function SettingsPage({
     if (picked) addRoot(picked);
   };
 
-  const toggleFlag = (key: keyof Omit<ScanRequest, "roots" | "combo_min_gain">) => {
+  const addExclude = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    const norm = clean.toLowerCase();
+    if (scanReq.exclude_paths.some((p) => p.toLowerCase() === norm)) return;
+    onChangeScanReq({
+      ...scanReq,
+      exclude_paths: [...scanReq.exclude_paths, clean],
+    });
+    setExcludeInput("");
+  };
+
+  const handleBrowseExclude = async () => {
+    const picked = await pickDirectory();
+    if (picked) addExclude(picked);
+  };
+
+  const removeExclude = (path: string) => {
+    onChangeScanReq({
+      ...scanReq,
+      exclude_paths: scanReq.exclude_paths.filter((p) => p !== path),
+    });
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const current = runtimeInfo?.version ?? "0.2.0";
+      const res = await checkLatestRelease(current);
+      setUpdateResult(res);
+    } catch (e) {
+      setUpdateError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const toggleFlag = (
+    key: keyof Omit<ScanRequest, "roots" | "combo_min_gain" | "exclude_paths">
+  ) => {
     onChangeScanReq({ ...scanReq, [key]: !scanReq[key] });
   };
 
@@ -131,6 +196,66 @@ export function SettingsPage({
         </div>
       </section>
 
+      {/* 排除目录（白名单 / 忽略列表） */}
+      <section className="glass-card rounded-2xl p-5 space-y-3">
+        <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+          <EyeOff className="w-4 h-4 text-[var(--accent-blue)]" />
+          <span>排除目录（忽略列表）</span>
+        </div>
+        <p className="text-xs text-[var(--text-muted)]">
+          加入忽略列表的目录及其子目录会被扫描引擎直接跳过，永远不会出现在清理清单中。你也可以在右侧证据抽屉中一键加入。
+        </p>
+        {scanReq.exclude_paths.length === 0 ? (
+          <div className="text-xs text-[var(--text-muted)] py-1">
+            当前尚未配置排除目录。
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {scanReq.exclude_paths.map((p) => (
+              <span
+                key={p}
+                className="glass-pill px-3 py-1.5 rounded-full text-xs mono text-[var(--text-primary)] flex items-center gap-2"
+              >
+                <span>{p}</span>
+                <button
+                  type="button"
+                  onClick={() => removeExclude(p)}
+                  aria-label={`移除排除目录 ${p}`}
+                  className="text-[var(--text-muted)] hover:text-[var(--accent-rose)] cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <div className="flex items-center gap-2 max-w-xl">
+          <input
+            type="text"
+            value={excludeInput}
+            onChange={(e) => setExcludeInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && addExclude(excludeInput)}
+            placeholder="输入要保护的目录，例如 D:\models\important"
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] flex-1 outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => addExclude(excludeInput)}
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+          >
+            添加
+          </button>
+          <button
+            type="button"
+            onClick={handleBrowseExclude}
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--accent-blue)] flex items-center gap-1.5 cursor-pointer"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>浏览…</span>
+          </button>
+        </div>
+      </section>
+
       {/* 扫描模块开关 */}
       <section className="glass-card rounded-2xl p-5 space-y-3">
         <div className="text-sm font-semibold text-[var(--text-primary)]">启用的扫描器模块</div>
@@ -160,6 +285,82 @@ export function SettingsPage({
             </label>
           ))}
         </div>
+      </section>
+
+      {/* 运行环境与版本更新检查 */}
+      <section className="glass-card rounded-2xl p-5 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+            <UserCheck className="w-4 h-4 text-[var(--accent-blue)]" />
+            <span>运行环境与版本检查</span>
+          </div>
+          <button
+            type="button"
+            disabled={checkingUpdate}
+            onClick={handleCheckUpdate}
+            className="glass-pill px-3.5 py-1.5 rounded-full text-xs font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+          >
+            {checkingUpdate ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            <span>{checkingUpdate ? "正在检查…" : "检查更新"}</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+          <div className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] space-y-0.5">
+            <div className="text-[11px] text-[var(--text-muted)]">当前版本与许可</div>
+            <div className="mono text-[var(--text-primary)] font-medium">
+              Dustpan v{runtimeInfo?.version ?? "0.2.0"} ({runtimeInfo?.os_arch ?? "x86_64"}) · GNU AGPL-3.0
+            </div>
+          </div>
+          <div className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] space-y-0.5">
+            <div className="text-[11px] text-[var(--text-muted)]">当前扫描的用户主目录</div>
+            <div className="mono text-[var(--text-primary)] truncate" title={runtimeInfo?.user_profile ?? ""}>
+              {runtimeInfo?.user_profile || "未获取到 USERPROFILE"}
+            </div>
+          </div>
+        </div>
+
+        <p className="text-[11.5px] text-[var(--text-muted)] leading-relaxed">
+          提示：若你的 Windows 日常账户为非管理员标准账户，在 UAC 提权切换到另一个管理员账号启动时，上方主目录可能指向管理员目录；如有需要可在「扫描根目录」手动补充你的工作目录。
+        </p>
+
+        {updateResult && (
+          <div className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-[var(--text-primary)]">
+              <CheckCircle2 className="w-4 h-4 text-[var(--accent-green)] shrink-0" />
+              {updateResult.hasUpdate ? (
+                <span>
+                  发现新版本 <strong className="mono">v{updateResult.latestVersion}</strong>（当前 v{updateResult.currentVersion}）
+                </span>
+              ) : (
+                <span>
+                  当前已是最新版本（<strong className="mono">v{updateResult.currentVersion}</strong>）
+                </span>
+              )}
+            </div>
+            {updateResult.hasUpdate && (
+              <button
+                type="button"
+                onClick={() => openExternalUrl(updateResult.releaseUrl)}
+                className="btn-primary px-3 py-1 rounded-full text-xs font-medium flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <span>前往下载</span>
+                <ExternalLink className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {updateError && (
+          <div className="rounded-xl px-3.5 py-2.5 bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] flex items-center gap-2 text-xs text-[var(--accent-amber)]">
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span>{updateError}</span>
+          </div>
+        )}
       </section>
 
       {/* CLI 联动说明 */}

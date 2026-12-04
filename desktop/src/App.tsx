@@ -26,6 +26,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getDefaultRoots,
+  getRuntimeInfo,
   isTauriRuntime,
   loadJournal,
   previewPlan,
@@ -46,9 +47,11 @@ import type {
   ColorSchemePref,
   JournalEntry,
   NavSection,
+  Outcome,
   PlanPreview,
   ReclaimItem,
   Report,
+  RuntimeInfo,
   ScanProgress,
   ScanRequest,
   Thing,
@@ -113,6 +116,33 @@ const NAV_CATEGORIES: Array<Exclude<NavSection, "overview" | "journal" | "settin
   "browser",
 ];
 
+const EXCLUDE_STORAGE_KEY = "dustpan-exclude-paths";
+
+function loadSavedExcludes(): string[] {
+  try {
+    const raw = localStorage.getItem(EXCLUDE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+    }
+  } catch {
+    /* ignore */
+  }
+  return [];
+}
+
+function normMatchPath(p: string): string {
+  return p.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+
+function pathMatchesExclude(target: string, exclude: string): boolean {
+  const t = normMatchPath(target);
+  const e = normMatchPath(exclude);
+  if (!t || !e) return false;
+  return t === e || (t.startsWith(e) && t[e.length] === "\\");
+}
+
 const DEFAULT_SCAN_REQ: ScanRequest = {
   roots: ["D:\\projects"],
   include_caches: true,
@@ -123,6 +153,7 @@ const DEFAULT_SCAN_REQ: ScanRequest = {
   include_temp: true,
   include_agent_home: true,
   combo_min_gain: 1_000_000_000,
+  exclude_paths: [],
 };
 
 function BrandMark() {
@@ -200,7 +231,11 @@ function applyTheme(pref: ColorSchemePref) {
 export default function App() {
   const nativeMode = isTauriRuntime();
   const [theme, setTheme] = useState<ColorSchemePref>(getInitialTheme);
-  const [scanReq, setScanReq] = useState<ScanRequest>(DEFAULT_SCAN_REQ);
+  const [scanReq, setScanReq] = useState<ScanRequest>(() => ({
+    ...DEFAULT_SCAN_REQ,
+    exclude_paths: loadSavedExcludes(),
+  }));
+  const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
   const [report, setReport] = useState<Report | null>(() =>
     nativeMode ? null : PREVIEW_REPORT
   );
@@ -288,35 +323,74 @@ export default function App() {
     setSelectedIds(next);
   }, []);
 
-  const triggerScan = useCallback(
-    async (req: ScanRequest) => {
-      setScanning(true);
-      setScanFinishing(false);
-      setScanError(null);
-      setScanProgress({
-        stage: "init",
-        message: "准备扫描…",
-        done_steps: 0,
-        total_steps: 8,
-        start_pct: 0,
-        end_pct: 26,
+  const handleChangeScanReq = useCallback((next: ScanRequest) => {
+    setScanReq(next);
+    try {
+      localStorage.setItem(EXCLUDE_STORAGE_KEY, JSON.stringify(next.exclude_paths));
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const handleExcludePath = useCallback(
+    (rawPath: string) => {
+      const clean = rawPath.trim();
+      if (!clean) return;
+      setScanReq((prev) => {
+        const exists = prev.exclude_paths.some(
+          (p) => normMatchPath(p) === normMatchPath(clean)
+        );
+        const nextExcludes = exists ? prev.exclude_paths : [...prev.exclude_paths, clean];
+        try {
+          localStorage.setItem(EXCLUDE_STORAGE_KEY, JSON.stringify(nextExcludes));
+        } catch {
+          /* ignore */
+        }
+        return { ...prev, exclude_paths: nextExcludes };
       });
-      try {
-        const rep = await runScan(req, (p) => setScanProgress(p));
-        setScanFinishing(true);
-        await new Promise((r) => setTimeout(r, 280));
-        setReport(rep);
-        selectPreselectedFromReport(rep);
-        setInspected(null);
-      } catch (e) {
-        setScanError(String(e));
-      } finally {
-        setScanning(false);
-        setScanFinishing(false);
-        setScanProgress(null);
-      }
+      setReport((prev) => {
+        if (!prev) return prev;
+        const removedItemIds = new Set<string>();
+        const nextThings = prev.things
+          .filter((t) => {
+            if (pathMatchesExclude(t.path, clean)) {
+              for (const it of t.items) removedItemIds.add(it.id);
+              return false;
+            }
+            return true;
+          })
+          .map((t) => {
+            const keptItems = t.items.filter((it) => {
+              if (it.path && pathMatchesExclude(it.path, clean)) {
+                removedItemIds.add(it.id);
+                return false;
+              }
+              return true;
+            });
+            return keptItems.length === t.items.length ? t : { ...t, items: keptItems };
+          })
+          .filter((t) => t.items.length > 0);
+        if (removedItemIds.size > 0) {
+          setSelectedIds((sel) => {
+            const nextSel = new Set(sel);
+            for (const id of removedItemIds) nextSel.delete(id);
+            return nextSel;
+          });
+        }
+        return { ...prev, things: nextThings };
+      });
+      setInspected((cur) => {
+        if (!cur) return null;
+        if (
+          pathMatchesExclude(cur.thing.path, clean) ||
+          (cur.item.path && pathMatchesExclude(cur.item.path, clean))
+        ) {
+          return null;
+        }
+        return cur;
+      });
     },
-    [selectPreselectedFromReport]
+    []
   );
 
   const refreshJournal = useCallback(async () => {
@@ -328,12 +402,89 @@ export default function App() {
     }
   }, []);
 
+  const handleExecCompleted = useCallback(
+    (outcomes: Outcome[]) => {
+      refreshJournal();
+      const doneIds = new Set(
+        outcomes.filter((o) => o.status === "done").map((o) => o.item_id)
+      );
+      if (doneIds.size === 0) return;
+
+      setReport((prev) => {
+        if (!prev) return prev;
+        const coveredByDone = new Set<string>(doneIds);
+        for (const t of prev.things) {
+          for (const it of t.items) {
+            if (doneIds.has(it.id)) {
+              for (const cid of it.covers) coveredByDone.add(cid);
+              if (it.action.kind === "compound") {
+                for (const mid of it.action.members) coveredByDone.add(mid);
+              }
+            }
+          }
+        }
+        const nextThings = prev.things
+          .map((t) => {
+            const keptItems = t.items.filter((it) => !coveredByDone.has(it.id));
+            return keptItems.length === t.items.length ? t : { ...t, items: keptItems };
+          })
+          .filter((t) => t.items.length > 0);
+        return { ...prev, things: nextThings };
+      });
+
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of doneIds) next.delete(id);
+        return next;
+      });
+      setInspected((cur) => (cur && doneIds.has(cur.item.id) ? null : cur));
+    },
+    [refreshJournal]
+  );
+
+  const triggerScan = useCallback(
+    async (req: ScanRequest) => {
+      setScanning(true);
+      setScanFinishing(false);
+      setScanError(null);
+      setScanProgress({
+        stage: "init",
+        message: "准备扫描…",
+        done_steps: 0,
+        total_steps: 3,
+        start_pct: 0,
+        end_pct: 18,
+      });
+      try {
+        const rep = await runScan(req, (p) => setScanProgress(p));
+        setScanFinishing(true);
+        await new Promise((r) => setTimeout(r, 220));
+        setReport(rep);
+        selectPreselectedFromReport(rep);
+        setInspected(null);
+        getRuntimeInfo()
+          .then(setRuntimeInfo)
+          .catch(() => {});
+      } catch (e) {
+        setScanError(String(e));
+      } finally {
+        setScanning(false);
+        setScanFinishing(false);
+        setScanProgress(null);
+      }
+    },
+    [selectPreselectedFromReport]
+  );
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     subscribeScanProgress((p) => setScanProgress(p)).then((fn) => {
       unlisten = fn;
     });
     refreshJournal();
+    getRuntimeInfo()
+      .then(setRuntimeInfo)
+      .catch(() => {});
     if (nativeMode) {
       getDefaultRoots()
         .then((roots) => {
@@ -793,15 +944,21 @@ export default function App() {
                 )}
 
               {section === "journal" && (
-                <JournalPage entries={journal} onRefresh={refreshJournal} />
+                <JournalPage
+                  entries={journal}
+                  onRefresh={refreshJournal}
+                  runtimeInfo={runtimeInfo}
+                  report={report}
+                />
               )}
 
               {section === "settings" && (
                 <SettingsPage
                   scanReq={scanReq}
-                  onChangeScanReq={setScanReq}
+                  onChangeScanReq={handleChangeScanReq}
                   theme={theme}
                   onChangeTheme={handleThemeChange}
+                  runtimeInfo={runtimeInfo}
                 />
               )}
             </div>
@@ -872,6 +1029,7 @@ export default function App() {
                 thing={inspected.thing}
                 item={inspected.item}
                 onClose={() => setInspected(null)}
+                onExcludePath={handleExcludePath}
               />
             </div>
           )}
@@ -882,10 +1040,7 @@ export default function App() {
       <PlanExecuteModal
         preview={preview}
         onClose={() => setPreview(null)}
-        onCompleted={() => {
-          refreshJournal();
-          triggerScan(scanReq);
-        }}
+        onCompleted={handleExecCompleted}
         onJumpJournal={() => {
           setPreview(null);
           setSection("journal");

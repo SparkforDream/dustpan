@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  EyeOff,
   FolderOpen,
   Layers,
   ShieldCheck,
@@ -17,9 +18,15 @@ interface EvidenceDrawerProps {
   thing: Thing | null;
   item: ReclaimItem | null;
   onClose: () => void;
+  onExcludePath?: (path: string) => void;
 }
 
-export function EvidenceDrawer({ thing, item, onClose }: EvidenceDrawerProps) {
+export function EvidenceDrawer({
+  thing,
+  item,
+  onClose,
+  onExcludePath,
+}: EvidenceDrawerProps) {
   const [copied, setCopied] = useState(false);
 
   if (!thing || !item) return null;
@@ -214,6 +221,23 @@ export function EvidenceDrawer({ thing, item, onClose }: EvidenceDrawerProps) {
           </div>
         </div>
       </div>
+
+      {/* 底部快速保护操作 */}
+      {onExcludePath && (item.path || thing.path) && (
+        <div className="px-5 py-3 border-t border-[var(--glass-border-subtle)] flex items-center justify-between gap-2 bg-[var(--glass-inset)]">
+          <span className="text-[11px] text-[var(--text-muted)]">
+            不想再看到这个目录？
+          </span>
+          <button
+            type="button"
+            onClick={() => onExcludePath(item.path ?? thing.path)}
+            className="glass-pill px-3 py-1.5 rounded-full text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+          >
+            <EyeOff className="w-3.5 h-3.5" />
+            <span>加入忽略列表</span>
+          </button>
+        </div>
+      )}
     </aside>
   );
 }

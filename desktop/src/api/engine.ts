@@ -6,7 +6,9 @@ import type {
   Outcome,
   PlanItemPreview,
   PlanPreview,
+  ReleaseCheckResult,
   Report,
+  RuntimeInfo,
   ScanProgress,
   ScanRequest,
 } from "../types";
@@ -221,4 +223,75 @@ export async function pickDirectory(): Promise<string | null> {
     return invoke<string | null>("pick_directory");
   }
   return null;
+}
+
+export async function getRuntimeInfo(): Promise<RuntimeInfo> {
+  if (isTauriRuntime()) {
+    return invoke<RuntimeInfo>("get_runtime_info");
+  }
+  return {
+    version: "0.2.0",
+    user_profile: "C:\\Users\\Developer",
+    os_arch: "x86_64",
+    last_scan_ms: null,
+  };
+}
+
+export async function openRecycleBin(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_recycle_bin");
+  }
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_external_url", { url });
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
+function compareSemver(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, "")
+      .split(".")
+      .map((part) => Number.parseInt(part, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export async function checkLatestRelease(currentVersion: string): Promise<ReleaseCheckResult> {
+  const resp = await fetch(
+    "https://api.github.com/repos/SparkforDream/dustpan/releases/latest",
+    {
+      headers: {
+        Accept: "application/vnd.github+json",
+      },
+    }
+  );
+  if (!resp.ok) {
+    throw new Error(`检查更新失败（HTTP ${resp.status}）`);
+  }
+  const data = (await resp.json()) as {
+    tag_name?: string;
+    html_url?: string;
+    published_at?: string;
+  };
+  const latestVersion = (data.tag_name ?? currentVersion).replace(/^v/i, "");
+  const releaseUrl =
+    data.html_url ?? "https://github.com/SparkforDream/dustpan/releases/latest";
+  return {
+    hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
+    currentVersion,
+    latestVersion,
+    releaseUrl,
+    publishedAt: data.published_at,
+  };
 }

@@ -62,8 +62,8 @@ Grab the latest release from **[GitHub Releases](https://github.com/SparkforDrea
 
 | Package | Best For | Notes |
 | --- | --- | --- |
-| **`Dustpan_0.1.1_x64-setup.exe`** | **One-Click Installer (Recommended)** | Per-user NSIS wizard with desktop & Start Menu shortcuts and standard Windows uninstaller; app auto-requests UAC elevation on launch |
-| **`Dustpan_0.1.1_x64-portable.zip`** | **Portable Bundle** | Unzip and run; includes desktop `dustpan.exe` (auto-elevates via UAC) and CLI `agentsweep.exe` |
+| **`Dustpan_0.2.0_x64-setup.exe`** | **One-Click Installer (Recommended)** | Per-user NSIS wizard (with embedded GNU AGPL-3.0 license), desktop & Start Menu shortcuts, and standard Windows uninstaller; app auto-requests UAC elevation on launch |
+| **`Dustpan_0.2.0_x64-portable.zip`** | **Portable Bundle** | Unzip and run; includes desktop `dustpan.exe` (auto-elevates via UAC) and CLI `agentsweep.exe` |
 | **`SHA256SUMS.txt`** | **Verification** | SHA-256 checksums for all release artifacts |
 
 ---
@@ -198,6 +198,7 @@ cargo test --workspace --lib --bins --test scan_tests
 
 ## Releases
 
+- **[`v0.2.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.2.0)**: Rebuilt the core scanning engine with zero-extra-syscall NTFS metadata reads, multi-threaded parallel traversal, and in-memory PATH resolution (15x–23x faster dev-cache scans); added directory exclude whitelist, AI/dev environment variable discovery, instant post-cleanup UI updates, one-click Recycle Bin & sanitized diagnostics, lightweight update checker, and embedded GNU AGPL-3.0 in the NSIS installer.
 - **[`v0.1.1`](https://github.com/SparkforDream/dustpan/releases/tag/v0.1.1)**: Replaced PowerShell deletion with native in-process Windows COM `IFileOperation` batch recycling, added automatic UAC elevation on desktop launch, fixed Windows local code page error decoding and Junction target-volume Recycle Bin counting, and added clear HRESULT diagnostics.
 - **[`v0.1.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.1.0)**: Initial public release with all 8 semantic scanners, frameless Liquid Glass desktop app, CLI binary, and Windows NSIS one-click installer.
 

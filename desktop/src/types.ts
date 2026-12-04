@@ -81,6 +81,22 @@ export interface ScanRequest {
   include_temp: boolean;
   include_agent_home: boolean;
   combo_min_gain: number;
+  exclude_paths: string[];
+}
+
+export interface RuntimeInfo {
+  version: string;
+  user_profile: string;
+  os_arch: string;
+  last_scan_ms: number | null;
+}
+
+export interface ReleaseCheckResult {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseUrl: string;
+  publishedAt?: string;
 }
 
 export interface ScanProgress {

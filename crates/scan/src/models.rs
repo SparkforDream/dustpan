@@ -18,6 +18,8 @@ use crate::{RECENT_SECONDS, ScanConfig, caches::home_dir};
 struct ModelRule {
     id: &'static str,
     label: &'static str,
+    /// 优先检查的标准环境变量 `(变量名, 可选子目录)`，兼容 C 盘外迁用户。
+    env_vars: &'static [(&'static str, &'static str)],
     /// 相对用户主目录。可能含 `~` 之外的占位（这里不用）。
     rel: &'static str,
     restore: Option<&'static str>,
@@ -29,6 +31,7 @@ const RULES: &[ModelRule] = &[
     ModelRule {
         id: "ollama",
         label: "Ollama 模型",
+        env_vars: &[("OLLAMA_MODELS", "")],
         rel: r".ollama\models",
         restore: Some("ollama pull <模型名>"),
         reason: "Ollama 下载的模型权重",
@@ -37,6 +40,12 @@ const RULES: &[ModelRule] = &[
     ModelRule {
         id: "huggingface",
         label: "HuggingFace 缓存",
+        env_vars: &[
+            ("HUGGINGFACE_HUB_CACHE", ""),
+            ("HF_HUB_CACHE", ""),
+            ("HF_HOME", "hub"),
+            ("HF_HOME", ""),
+        ],
         rel: r".cache\huggingface",
         restore: Some("重新从 HuggingFace 下载"),
         reason: "transformers / diffusers 下载的权重与数据集",
@@ -45,6 +54,7 @@ const RULES: &[ModelRule] = &[
     ModelRule {
         id: "modelscope",
         label: "ModelScope 缓存",
+        env_vars: &[("MODELSCOPE_CACHE", "")],
         rel: r".cache\modelscope",
         restore: Some("重新从 ModelScope 下载"),
         reason: "ModelScope 下载的权重",
@@ -53,6 +63,7 @@ const RULES: &[ModelRule] = &[
     ModelRule {
         id: "lmstudio",
         label: "LM Studio 模型",
+        env_vars: &[("LMSTUDIO_MODELS_DIR", "")],
         rel: r".cache\lm-studio\models",
         restore: Some("重新在 LM Studio 里下载"),
         reason: "LM Studio 的 GGUF 模型",
@@ -61,6 +72,7 @@ const RULES: &[ModelRule] = &[
     ModelRule {
         id: "torch-hub",
         label: "Torch Hub 缓存",
+        env_vars: &[("TORCH_HOME", "hub"), ("TORCH_HOME", "")],
         rel: r".cache\torch\hub",
         restore: Some("torch.hub.load 会重新下载"),
         reason: "PyTorch 预训练权重",
@@ -77,93 +89,143 @@ const WEIGHT_EXTENSIONS: &[&str] = &[
 /// 小于这个体积不当模型——几十 MB 的是配置或分片索引。
 const MIN_MODEL_BYTES: u64 = 50_000_000;
 
-/// 扫全部模型目录。
+/// 收集某条模型规则对应的去重候选路径（环境变量优先 + 默认位置，应对外迁到 D/E 盘）。
+fn candidate_model_paths(rule: &ModelRule, home: &str) -> Vec<(String, bool)> {
+    let mut cands: Vec<(String, bool)> = Vec::new();
+    for &(var_name, sub) in rule.env_vars {
+        if let Ok(raw) = std::env::var(var_name) {
+            let trimmed = raw.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                let p = if sub.is_empty() {
+                    trimmed.to_string()
+                } else {
+                    format!("{}\\{sub}", trimmed.trim_end_matches(['\\', '/']))
+                };
+                if wfs::is_dir(&p) && !cands.iter().any(|(existing, _)| wfs::same_dir(existing, &p))
+                {
+                    cands.push((p, true));
+                    break;
+                }
+            }
+        }
+    }
+    let default_path = format!("{home}\\{}", rule.rel);
+    if wfs::is_dir(&default_path)
+        && !cands
+            .iter()
+            .any(|(existing, _)| wfs::same_dir(existing, &default_path))
+    {
+        cands.push((default_path, false));
+    }
+    cands
+}
+
+/// 扫全部模型目录（优先感知环境变量）。
 #[must_use]
 pub fn scan_models(cfg: &ScanConfig) -> (Vec<Thing>, Vec<agentsweep_core::Issue>) {
     let home = home_dir();
+    let exclude_keys = wfs::prepare_exclude_keys(&cfg.exclude_paths);
     let mut things = Vec::new();
     let issues = Vec::new();
 
     for rule in RULES {
-        let path = format!("{home}\\{}", rule.rel);
-        if !wfs::is_dir(&path) {
-            continue;
-        }
-        let opts = wfs::WalkOptions {
-            budget: cfg.budget,
-            collect_files: true,
-            ..Default::default()
-        };
-        let (res, files) = wfs::walk_tree(&path, &opts);
+        let candidates = candidate_model_paths(rule, &home);
+        for (idx, (path, from_env)) in candidates.into_iter().enumerate() {
+            if wfs::is_excluded(&path, &exclude_keys) {
+                continue;
+            }
+            let opts = wfs::WalkOptions {
+                budget: cfg.budget,
+                collect_files: true,
+                ..Default::default()
+            };
+            let (res, files) = wfs::walk_tree(&path, &opts);
 
-        let weights: Vec<&wfs::FileInfo> = files
-            .iter()
-            .filter(|f| {
-                f.path
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|ext| WEIGHT_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
-            })
-            .collect();
+            let weights: Vec<&wfs::FileInfo> = files
+                .iter()
+                .filter(|f| {
+                    f.path
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|ext| WEIGHT_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+                })
+                .collect();
 
-        // 没有权重文件的不当模型
-        if weights.is_empty() {
-            continue;
-        }
-        let weight_bytes: u64 = weights.iter().map(|f| f.alloc).sum();
-        if weight_bytes < MIN_MODEL_BYTES {
-            continue;
-        }
+            // 没有权重文件的不当模型
+            if weights.is_empty() {
+                continue;
+            }
+            let weight_bytes: u64 = weights.iter().map(|f| f.alloc).sum();
+            if weight_bytes < MIN_MODEL_BYTES {
+                continue;
+            }
 
-        let recent = res.newest.is_some_and(|t| cfg.now - t < RECENT_SECONDS);
+            let recent = res.newest.is_some_and(|t| cfg.now - t < RECENT_SECONDS);
+            let item_id = if idx == 0 {
+                format!("model:{}", rule.id)
+            } else {
+                format!("model:{}:default", rule.id)
+            };
+            let title = if idx == 0 {
+                rule.label.to_string()
+            } else {
+                format!("{}（默认位置）", rule.label)
+            };
 
-        let mut item = ReclaimItem {
-            id: format!("model:{}", rule.id),
-            label: rule.label.to_string(),
-            // 模型是「你的文件」，不是「可再生缓存」
-            tier: Tier::Yours,
-            bytes: res.bytes,
-            // 只用权重部分算可腾出量：配置和小文件删了也省不了几 KB
-            estimate: weight_bytes,
-            estimate_is_lower_bound: false,
-            path: Some(path.clone()),
-            action: Action::Delete {
-                paths: vec![path.clone()],
-            },
-            restore: rule.restore.map(str::to_string),
-            reason: rule.reason.to_string(),
-            preselected: false, // 模型永远不预选
-            confidence: Confidence::High,
-            rule_id: rule.id.to_string(),
-            warnings: vec![format!(
-                "共 {} 个权重文件，合计约 {}",
-                weights.len(),
-                agentsweep_core::human(weight_bytes)
-            )],
-            covers: Vec::new(),
-        };
-        if let Some(note) = rule.note {
-            item.warnings.push(note.to_string());
-        }
-        if recent {
-            item.warnings.push("7 天内有写入".to_string());
-        }
-        item.warnings
-            .push("模型要重新下载，不是能本地重建的东西".to_string());
+            let mut item = ReclaimItem {
+                id: item_id.clone(),
+                label: title.clone(),
+                // 模型是「你的文件」，不是「可再生缓存」
+                tier: Tier::Yours,
+                bytes: res.bytes,
+                // 只用权重部分算可腾出量：配置和小文件删了也省不了几 KB
+                estimate: weight_bytes,
+                estimate_is_lower_bound: false,
+                path: Some(path.clone()),
+                action: Action::Delete {
+                    paths: vec![path.clone()],
+                },
+                restore: rule.restore.map(str::to_string),
+                reason: rule.reason.to_string(),
+                preselected: false, // 模型永远不预选
+                confidence: Confidence::High,
+                rule_id: rule.id.to_string(),
+                warnings: vec![format!(
+                    "共 {} 个权重文件，合计约 {}",
+                    weights.len(),
+                    agentsweep_core::human(weight_bytes)
+                )],
+                covers: Vec::new(),
+            };
+            if let Some(note) = rule.note {
+                item.warnings.push(note.to_string());
+            }
+            if recent {
+                item.warnings.push("7 天内有写入".to_string());
+            }
+            item.warnings
+                .push("模型要重新下载，不是能本地重建的东西".to_string());
 
-        things.push(Thing {
-            id: format!("model:{}", rule.id),
-            kind: ThingKind::Model,
-            title: rule.label.to_string(),
-            path,
-            bytes: res.bytes,
-            last_active: None,
-            activity_source: "文件改动".to_string(),
-            age_days: res.newest.map(|t| ((cfg.now - t) / 86400.0).max(0.0)),
-            detail: Some(format!("{} 个权重文件", weights.len())),
-            markers: Vec::new(),
-            items: vec![item],
-        });
+            let detail = if from_env {
+                format!("{} 个权重文件 · 路径来自环境变量", weights.len())
+            } else {
+                format!("{} 个权重文件", weights.len())
+            };
+
+            things.push(Thing {
+                id: item_id,
+                kind: ThingKind::Model,
+                title,
+                path,
+                bytes: res.bytes,
+                last_active: None,
+                activity_source: "文件改动".to_string(),
+                age_days: res.newest.map(|t| ((cfg.now - t) / 86400.0).max(0.0)),
+                detail: Some(detail),
+                markers: Vec::new(),
+                items: vec![item],
+            });
+        }
     }
 
     things.sort_by_key(|x| std::cmp::Reverse(x.reclaimable()));

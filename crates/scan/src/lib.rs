@@ -34,7 +34,7 @@ mod worktrees;
 
 pub use agenthome::{parse_timestamp_name, scan_agent_home};
 pub use browser::scan_browser;
-pub use caches::scan_global_caches;
+pub use caches::{scan_global_caches, scan_global_caches_with_progress};
 pub use combo::{
     MIN_ORPHAN_VENV_BYTES, is_venv_dir, refine_shared_things, scan_orphan_venvs,
     venv_restore_hint,
@@ -105,6 +105,8 @@ pub struct ScanConfig {
     pub min_frame_sequence_bytes: u64,
     /// 只扫 agent 数据目录。
     pub agent_home: bool,
+    /// 用户配置的排除目录（白名单），命中及其子目录均跳过扫描与展示。
+    pub exclude_paths: Vec<String>,
 }
 
 impl ScanConfig {
@@ -129,6 +131,7 @@ impl ScanConfig {
             min_frame_image_bytes: frames::MIN_IMAGE_BYTES,
             min_frame_sequence_bytes: frames::MIN_SEQUENCE_BYTES,
             agent_home: false,
+            exclude_paths: Vec::new(),
         }
     }
 }
@@ -188,15 +191,19 @@ pub fn scan_projects(cfg: &ScanConfig) -> ProjectScan {
 fn scan_projects_raw(cfg: &ScanConfig) -> ProjectScan {
     let mut out = ProjectScan::default();
     let by_dir = rules_by_dir();
+    let exclude_keys = wfs::prepare_exclude_keys(&cfg.exclude_paths);
 
     for root in &cfg.roots {
-        if !wfs::is_dir(root) {
+        if !wfs::is_dir(root) || wfs::is_excluded(root, &exclude_keys) {
             continue;
         }
         let mut stack: Vec<String> = vec![root.clone()];
         let mut visited: HashSet<String> = HashSet::new();
 
         while let Some(dir) = stack.pop() {
+            if wfs::is_excluded(&dir, &exclude_keys) {
+                continue;
+            }
             let key = dir.to_lowercase();
             if !visited.insert(key) {
                 continue;
@@ -209,7 +216,7 @@ fn scan_projects_raw(cfg: &ScanConfig) -> ProjectScan {
                 // 不是项目：继续往下找，但跳过明显的产物目录
                 for name in &children {
                     let child = join(&dir, name);
-                    if wfs::is_reparse_point(&child) {
+                    if wfs::is_reparse_point(&child) || wfs::is_excluded(&child, &exclude_keys) {
                         continue;
                     }
                     if !wfs::is_dir(&child) {
@@ -442,23 +449,61 @@ pub(crate) fn basename(path: &str) -> String {
         .to_string()
 }
 
-/// 顶层入口。
+/// 统一按白名单排除目录过滤扫描结果（既过滤顶层 Thing，也过滤内部子 ReclaimItem）。
+#[must_use]
+pub fn filter_excluded_things(things: Vec<Thing>, exclude_paths: &[String]) -> Vec<Thing> {
+    if exclude_paths.is_empty() {
+        return things;
+    }
+    let keys = wfs::prepare_exclude_keys(exclude_paths);
+    if keys.is_empty() {
+        return things;
+    }
+    let mut kept = Vec::with_capacity(things.len());
+    for mut thing in things {
+        if wfs::is_excluded(&thing.path, &keys) {
+            continue;
+        }
+        thing.items.retain(|item| {
+            item.path
+                .as_deref()
+                .is_none_or(|p| !wfs::is_excluded(p, &keys))
+        });
+        if !thing.items.is_empty() {
+            kept.push(thing);
+        }
+    }
+    kept
+}
+
+/// 顶层入口（并行调度各独立扫描器）。
 #[must_use]
 pub fn scan(cfg: &ScanConfig) -> Report {
     let started = cfg.now;
     let mut report = Report::new(cfg.roots.clone(), format!("@{started}"));
 
-    // 只扫 agent 数据目录时，项目与孤儿 venv 扫描不参与
-    if !cfg.agent_home {
-        let result = scan_projects_raw(cfg);
+    // 第一批并行：项目/孤儿 venv + 全局开发缓存
+    let (proj_opt, orphan_opt, caches_opt) = std::thread::scope(|s| {
+        let proj_h = (!cfg.agent_home).then(|| s.spawn(|| scan_projects_raw(cfg)));
+        let orphan_h = (!cfg.agent_home).then(|| s.spawn(|| scan_orphan_venvs(cfg)));
+        let caches_h = cfg.include_caches.then(|| s.spawn(|| scan_global_caches(cfg)));
+
+        (
+            proj_h.and_then(|h| h.join().ok()),
+            orphan_h.and_then(|h| h.join().ok()),
+            caches_h.and_then(|h| h.join().ok()),
+        )
+    });
+
+    if let Some(result) = proj_opt {
         report.things = result.things;
         report.scanned_dirs = result.scanned_dirs;
         report.scanned_files = result.scanned_files;
-        report.things.extend(scan_orphan_venvs(cfg));
     }
-
-    if cfg.include_caches {
-        let (things, issues) = scan_global_caches(cfg);
+    if let Some(orphans) = orphan_opt {
+        report.things.extend(orphans);
+    }
+    if let Some((things, issues)) = caches_opt {
         report.things.extend(things);
         report.issues.extend(issues);
     }
@@ -467,37 +512,32 @@ pub fn scan(cfg: &ScanConfig) -> Report {
     if !cfg.agent_home {
         refine_shared_things(&mut report.things, cfg);
     }
-    if cfg.include_models {
-        let (things, issues) = scan_models(cfg);
-        report.things.extend(things);
-        report.issues.extend(issues);
-    }
-    if cfg.include_frames {
-        let (things, issues) = scan_frames(cfg);
-        report.things.extend(things);
-        report.issues.extend(issues);
-    }
-    if cfg.include_browser {
-        let (things, issues) = scan_browser(cfg);
-        report.things.extend(things);
-        report.issues.extend(issues);
-    }
-    if cfg.include_worktrees {
-        let (things, issues) = scan_worktrees(cfg);
-        report.things.extend(things);
-        report.issues.extend(issues);
-    }
-    if cfg.include_temp {
-        let (things, issues) = scan_temp_dir(cfg);
-        report.things.extend(things);
-        report.issues.extend(issues);
-    }
-    if cfg.agent_home {
-        let (things, issues) = scan_agent_home(cfg);
+
+    // 第二批并行：模型 / 渲染帧 / 浏览器 / worktrees / temp / agent_home 彼此无依赖
+    let extras = std::thread::scope(|s| {
+        let m_h = cfg.include_models.then(|| s.spawn(|| scan_models(cfg)));
+        let f_h = cfg.include_frames.then(|| s.spawn(|| scan_frames(cfg)));
+        let b_h = cfg.include_browser.then(|| s.spawn(|| scan_browser(cfg)));
+        let w_h = cfg.include_worktrees.then(|| s.spawn(|| scan_worktrees(cfg)));
+        let t_h = cfg.include_temp.then(|| s.spawn(|| scan_temp_dir(cfg)));
+        let a_h = cfg.agent_home.then(|| s.spawn(|| scan_agent_home(cfg)));
+
+        [
+            m_h.and_then(|h| h.join().ok()),
+            f_h.and_then(|h| h.join().ok()),
+            b_h.and_then(|h| h.join().ok()),
+            w_h.and_then(|h| h.join().ok()),
+            t_h.and_then(|h| h.join().ok()),
+            a_h.and_then(|h| h.join().ok()),
+        ]
+    });
+
+    for (things, issues) in extras.into_iter().flatten() {
         report.things.extend(things);
         report.issues.extend(issues);
     }
 
+    report.things = filter_excluded_things(report.things, &cfg.exclude_paths);
     report
         .things
         .sort_by_key(|x| std::cmp::Reverse(x.reclaimable()));

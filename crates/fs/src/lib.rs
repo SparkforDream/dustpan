@@ -16,10 +16,12 @@
 //! **三、`GetCompressedFileSizeW` 逐文件调用太慢。**
 //! 实测 637k 文件耗 85 秒。所以只对压缩/稀疏/云占位文件问它，其余按簇取整。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -323,108 +325,301 @@ pub struct WalkResult {
     pub errors: u64,
 }
 
-/// 遍历一棵子树。
+/// 快速计算单文件实际占用，仅在压缩/稀疏/云占位时按需查询 `GetCompressedFileSizeW`。
+#[inline]
+fn alloc_size_entry(entry: &std::fs::DirEntry, meta: &std::fs::Metadata, cluster: u64) -> u64 {
+    let attrs = meta.file_attributes();
+    if attrs & NEEDS_EXACT != 0 {
+        let full = entry.path().to_string_lossy().to_string();
+        return alloc_size(&short_path(&full), meta, cluster);
+    }
+    let size = meta.file_size();
+    if size == 0 {
+        return 0;
+    }
+    size.div_ceil(cluster) * cluster
+}
+
+/// 遍历一棵子树（自动启用多线程并行与零额外 syscall 元数据读取）。
 ///
 /// **量产物时必须传空的 `stop_names`。** 早先版本用全局 STOP_NAMES 截断，
 /// 结果 `node_modules` 里有 `.git` 子目录时，273 MB 只量到 4.7 MB。
 pub fn walk_tree(root: &str, opts: &WalkOptions) -> (WalkResult, Vec<FileInfo>) {
-    let mut res = WalkResult::default();
-    let mut out: Vec<FileInfo> = Vec::new();
+    let default_threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 6));
+    walk_tree_with_threads(root, opts, default_threads)
+}
+
+/// 指定最大线程数遍历一棵子树。
+///
+/// 外层已经按多任务并行扫描时，可传入较小的 `max_threads`（如 `2..=4`）避免线程过多。
+pub fn walk_tree_with_threads(
+    root: &str,
+    opts: &WalkOptions,
+    max_threads: usize,
+) -> (WalkResult, Vec<FileInfo>) {
     if !is_dir(root) {
-        return (res, out);
+        return (WalkResult::default(), Vec::new());
     }
 
     let cluster = cluster_size(root);
-    let mut seen: u64 = 0;
+    let worker_count = if opts.budget.is_some_and(|b| b <= 500) {
+        1
+    } else {
+        max_threads.clamp(1, 8)
+    };
+
+    if worker_count == 1 {
+        return walk_tree_single(root, opts, cluster);
+    }
+
+    struct QueueState {
+        dirs: Vec<PathBuf>,
+        active: usize,
+    }
+
+    let queue = (
+        Mutex::new(QueueState {
+            dirs: vec![PathBuf::from(long_path(root))],
+            active: 0,
+        }),
+        Condvar::new(),
+    );
+    let seen = AtomicU64::new(0);
+    let truncated = AtomicBool::new(false);
+    let results: Mutex<Vec<(WalkResult, Vec<FileInfo>)>> = Mutex::new(Vec::with_capacity(worker_count));
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut local_res = WalkResult::default();
+                let mut local_out: Vec<FileInfo> = Vec::new();
+                let mut pending_dirs: Vec<PathBuf> = Vec::new();
+                let (lock, cvar) = &queue;
+
+                loop {
+                    let cur = {
+                        let Ok(mut state) = lock.lock() else {
+                            break;
+                        };
+                        loop {
+                            if truncated.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Some(dir) = state.dirs.pop() {
+                                state.active += 1;
+                                break dir;
+                            }
+                            if state.active == 0 {
+                                cvar.notify_all();
+                                drop(state);
+                                if let Ok(mut guard) = results.lock() {
+                                    guard.push((local_res, local_out));
+                                }
+                                return;
+                            }
+                            let Ok(next) = cvar.wait(state) else {
+                                return;
+                            };
+                            state = next;
+                        }
+                    };
+
+                    pending_dirs.clear();
+                    scan_dir_entries(
+                        &cur,
+                        opts,
+                        cluster,
+                        &seen,
+                        &truncated,
+                        &mut local_res,
+                        &mut local_out,
+                        &mut pending_dirs,
+                    );
+
+                    if let Ok(mut state) = lock.lock() {
+                        if !truncated.load(Ordering::Relaxed) && !pending_dirs.is_empty() {
+                            state.dirs.append(&mut pending_dirs);
+                        }
+                        state.active -= 1;
+                        if truncated.load(Ordering::Relaxed)
+                            || !state.dirs.is_empty()
+                            || state.active == 0
+                        {
+                            cvar.notify_all();
+                        }
+                    }
+
+                    if truncated.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+
+                if let Ok(mut guard) = results.lock() {
+                    guard.push((local_res, local_out));
+                }
+            });
+        }
+    });
+
+    let mut total = WalkResult::default();
+    let mut total_out: Vec<FileInfo> = Vec::new();
+    if let Ok(parts) = results.into_inner() {
+        for (part, mut files) in parts {
+            total.files += part.files;
+            total.dirs += part.dirs;
+            total.bytes += part.bytes;
+            total.errors += part.errors;
+            if let Some(t) = part.newest
+                && t > total.newest.unwrap_or(0.0)
+            {
+                total.newest = Some(t);
+            }
+            if !files.is_empty() {
+                total_out.append(&mut files);
+            }
+        }
+    }
+    total.truncated = truncated.load(Ordering::Relaxed);
+    (total, total_out)
+}
+
+fn walk_tree_single(
+    root: &str,
+    opts: &WalkOptions,
+    cluster: u64,
+) -> (WalkResult, Vec<FileInfo>) {
+    let mut res = WalkResult::default();
+    let mut out: Vec<FileInfo> = Vec::new();
+    let seen = AtomicU64::new(0);
+    let truncated = AtomicBool::new(false);
     let mut stack: Vec<PathBuf> = vec![PathBuf::from(long_path(root))];
 
     while let Some(cur) = stack.pop() {
-        let entries = match std::fs::read_dir(&cur) {
+        if truncated.load(Ordering::Relaxed) {
+            break;
+        }
+        scan_dir_entries(
+            &cur,
+            opts,
+            cluster,
+            &seen,
+            &truncated,
+            &mut res,
+            &mut out,
+            &mut stack,
+        );
+    }
+    res.truncated = truncated.load(Ordering::Relaxed);
+    (res, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_dir_entries(
+    cur: &PathBuf,
+    opts: &WalkOptions,
+    cluster: u64,
+    seen: &AtomicU64,
+    truncated: &AtomicBool,
+    res: &mut WalkResult,
+    out: &mut Vec<FileInfo>,
+    next_dirs: &mut Vec<PathBuf>,
+) {
+    let entries = match std::fs::read_dir(cur) {
+        Ok(e) => e,
+        Err(_) => {
+            res.errors += 1;
+            return;
+        }
+    };
+    let check_stop_names = !opts.stop_names.is_empty();
+    let check_stop_markers = !opts.stop_markers.is_empty();
+
+    for entry in entries {
+        let entry = match entry {
             Ok(e) => e,
             Err(_) => {
                 res.errors += 1;
                 continue;
             }
         };
-        for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => {
-                    res.errors += 1;
-                    continue;
-                }
-            };
-            seen += 1;
-            if let Some(limit) = opts.budget
-                && seen > limit
-            {
-                res.truncated = true;
-                return (res, out);
+        if let Some(limit) = opts.budget {
+            let count = seen.fetch_add(1, Ordering::Relaxed) + 1;
+            if count > limit {
+                truncated.store(true, Ordering::Relaxed);
+                return;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let full_buf = entry.path();
-            let full = full_buf.to_string_lossy().to_string();
-            let shown = short_path(&full);
+        }
 
-            let meta = match std::fs::symlink_metadata(&full) {
-                Ok(m) => m,
-                Err(_) => {
-                    res.errors += 1;
-                    continue;
-                }
-            };
+        // Windows 下 `entry.file_type()` 与非符号链接时的 `entry.metadata()`
+        // 均直接读取 `FindNextFileW` 已返回的 `WIN32_FIND_DATAW`（0 次额外系统调用）。
+        // 先拦截 symlink/junction，再读 metadata，彻底消除逐文件 `symlink_metadata` 带来的内核开销。
+        let Ok(ft) = entry.file_type() else {
+            res.errors += 1;
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
 
-            if meta.file_attributes() & ATTR_REPARSE_POINT != 0 {
-                continue; // junction / symlink：不跟随、不计入
-            }
+        let Ok(meta) = entry.metadata() else {
+            res.errors += 1;
+            continue;
+        };
+        if meta.file_attributes() & ATTR_REPARSE_POINT != 0 {
+            continue; // junction / symlink / 重解析点：不跟随、不计入
+        }
 
-            if meta.is_dir() {
-                res.dirs += 1;
+        if ft.is_dir() {
+            res.dirs += 1;
+            if check_stop_names {
+                let name = entry.file_name().to_string_lossy().to_string();
                 if opts.stop_names.contains(&name) {
                     continue;
                 }
-                if !opts.stop_markers.is_empty() {
-                    let inner: HashSet<String> = std::fs::read_dir(&full)
-                        .map(|it| {
-                            it.filter_map(Result::ok)
-                                .map(|e| e.file_name().to_string_lossy().to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if opts.stop_markers.iter().any(|m| inner.contains(m)) {
-                        continue;
-                    }
+            }
+            let full_buf = entry.path();
+            if check_stop_markers {
+                let inner: HashSet<String> = std::fs::read_dir(&full_buf)
+                    .map(|it| {
+                        it.filter_map(Result::ok)
+                            .map(|e| e.file_name().to_string_lossy().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if opts.stop_markers.iter().any(|m| inner.contains(m)) {
+                    continue;
                 }
-                stack.push(full_buf);
-            } else if meta.is_file() {
-                let alloc = if opts.with_alloc {
-                    alloc_size(&shown, &meta, cluster)
-                } else {
-                    meta.file_size()
-                };
-                res.files += 1;
-                res.bytes += alloc;
-                let mtime = mtime_of(&meta);
-                if mtime > res.newest.unwrap_or(0.0) {
-                    res.newest = Some(mtime);
-                }
-                if opts.collect_files {
-                    let (volume, index, links) =
-                        handle_info(&shown).unwrap_or((0, 0, 1));
-                    out.push(FileInfo {
-                        path: shown,
-                        volume,
-                        index,
-                        links,
-                        alloc,
-                        logical: meta.file_size(),
-                        mtime,
-                    });
-                }
+            }
+            next_dirs.push(full_buf);
+        } else if ft.is_file() {
+            let alloc = if opts.with_alloc {
+                alloc_size_entry(&entry, &meta, cluster)
+            } else {
+                meta.file_size()
+            };
+            res.files += 1;
+            res.bytes += alloc;
+            let mtime = mtime_of(&meta);
+            if mtime > res.newest.unwrap_or(0.0) {
+                res.newest = Some(mtime);
+            }
+            if opts.collect_files {
+                let full = entry.path().to_string_lossy().to_string();
+                let shown = short_path(&full);
+                let (volume, index, links) = handle_info(&shown).unwrap_or((0, 0, 1));
+                out.push(FileInfo {
+                    path: shown,
+                    volume,
+                    index,
+                    links,
+                    alloc,
+                    logical: meta.file_size(),
+                    mtime,
+                });
             }
         }
     }
-    (res, out)
 }
 
 #[must_use]
@@ -480,78 +675,151 @@ pub fn silent_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
     cmd
 }
 
+static TOOL_CACHE: OnceLock<Mutex<HashMap<String, Option<Vec<String>>>>> = OnceLock::new();
+
 #[must_use]
 pub fn resolve_tool(name: &str) -> Option<Vec<String>> {
-    // 已经是绝对路径就直接用
-    let found = if name.contains('\\') || name.contains('/') {
-        if std::path::Path::new(name).exists() {
-            name.to_string()
-        } else {
-            return None;
+    // 已经是绝对或相对路径就直接检查，不走全局名称缓存
+    if name.contains('\\') || name.contains('/') {
+        if std::path::Path::new(name).is_file() {
+            return Some(wrap_tool_invocation(name.to_string()));
         }
-    } else {
-        let out = silent_command("where").arg(name).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
+        return None;
+    }
 
-        // **`where` 会输出不带扩展名的路径，而且那个文件往往真的存在。**
-        //
-        // 本机实测 `where pnpm` 返回 `C:\Users\x\AppData\Roaming\npm\pnpm`，
-        // 磁盘上确实有这个文件——它是 npm 给 **bash/WSL** 用的 shell 脚本
-        // （824 字节的文本），不是 Windows 可执行文件。同一个目录下还有
-        // `pnpm.cmd`（331 字节，真正的入口）和 `pnpm.ps1`。
-        //
-        // 所以判断顺序必须是「先扩展名、后裸名」，反过来会拿到那个
-        // bash 脚本，spawn 时报"不是有效的 Win32 应用"，而错误信息
-        // 看起来像是工具装坏了。
-        let mut real = None;
-        'outer: for cand in &lines {
-            for ext in [".exe", ".cmd", ".bat", ".ps1"] {
-                let with_ext = format!("{cand}{ext}");
-                if std::path::Path::new(&with_ext).is_file() {
-                    real = Some(with_ext);
-                    break 'outer;
-                }
-            }
-        }
-        if real.is_none() {
-            // 没有带扩展名的版本，才考虑裸名（有些工具是真 ELF/脚本）
-            for cand in &lines {
-                if std::path::Path::new(cand).is_file() {
-                    real = Some(cand.clone());
-                    break;
-                }
-            }
-        }
-        // 一个都不存在时退回第一个候选，让 spawn 自己报错——比这里
-        // 假装"工具不存在"要好，那种伪装会把配置问题说成环境问题。
-        match real {
-            Some(p) => p,
-            None => lines.first()?.clone(),
-        }
-    };
+    let key = name.to_ascii_lowercase();
+    let cache = TOOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
 
-    let lower = found.to_lowercase();
+    let resolved = resolve_tool_from_path(name).map(wrap_tool_invocation);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, resolved.clone());
+    }
+    resolved
+}
+
+fn wrap_tool_invocation(found: String) -> Vec<String> {
+    let lower = found.to_ascii_lowercase();
     if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        Some(vec!["cmd".to_string(), "/c".to_string(), found])
+        vec!["cmd".to_string(), "/c".to_string(), found]
     } else if lower.ends_with(".ps1") {
-        Some(vec![
+        vec![
             "powershell".to_string(),
             "-NoProfile".to_string(),
             "-ExecutionPolicy".to_string(),
             "Bypass".to_string(),
             "-File".to_string(),
             found,
-        ])
+        ]
     } else {
-        Some(vec![found])
+        vec![found]
     }
+}
+
+/// 纯 Rust 检索 `PATH` + 扩展名优先级（避免反复拉起 `where.exe` 子进程）。
+///
+/// 保持「先扩展名（`.exe/.com/.cmd/.bat/.ps1`）、后裸名」顺序，
+/// 避免命中 npm 给 bash/WSL 留下的无扩展名同名脚本。
+fn resolve_tool_from_path(name: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+
+    let has_ext = std::path::Path::new(name).extension().is_some();
+    if has_ext {
+        for dir in &dirs {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().to_string());
+            }
+        }
+        return None;
+    }
+
+    const EXTS: &[&str] = &[".exe", ".com", ".cmd", ".bat", ".ps1"];
+    for dir in &dirs {
+        for ext in EXTS {
+            let cand = dir.join(format!("{name}{ext}"));
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().to_string());
+            }
+        }
+    }
+    // 同目录没有 Windows 可执行扩展名时再回退裸名
+    for dir in &dirs {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// 把路径规整为用于前缀比对的标准键（小写、正反斜杠统一为 `\`、去尾斜杠）。
+#[must_use]
+pub fn normalize_match_key(path: &str) -> String {
+    short_path(path)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// 预处理用户配置的排除目录列表：同时保留原始路径与 `real_path`（应对 NTFS Junction），去重后返回。
+#[must_use]
+pub fn prepare_exclude_keys(paths: &[String]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let k1 = normalize_match_key(trimmed);
+        if !k1.is_empty() && seen.insert(k1.clone()) {
+            keys.push(k1);
+        }
+        let rp = real_path(trimmed);
+        let k2 = normalize_match_key(&rp);
+        if !k2.is_empty() && seen.insert(k2.clone()) {
+            keys.push(k2);
+        }
+    }
+    keys
+}
+
+/// 判断目标路径是否命中排除目录（精确相等或位于排除目录内部，不误伤同前缀兄弟目录）。
+#[must_use]
+pub fn is_excluded(path: &str, exclude_keys: &[String]) -> bool {
+    if exclude_keys.is_empty() {
+        return false;
+    }
+    let key = normalize_match_key(path);
+    if matches_exclude_key(&key, exclude_keys) {
+        return true;
+    }
+    let real_key = normalize_match_key(&real_path(path));
+    real_key != key && matches_exclude_key(&real_key, exclude_keys)
+}
+
+#[inline]
+fn matches_exclude_key(key: &str, exclude_keys: &[String]) -> bool {
+    for ex in exclude_keys {
+        if key == ex {
+            return true;
+        }
+        if key.len() > ex.len()
+            && key.starts_with(ex.as_str())
+            && key.as_bytes()[ex.len()] == b'\\'
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 跑一个工具命令，返回 stdout。用 `resolve_tool` 处理 `.cmd` 垫片。
@@ -999,5 +1267,31 @@ mod tests {
         assert!(!is_file(r"C:\definitely\not\here\x.bin"));
         assert!(!is_dir(r"C:\definitely\not\here"));
         assert!(file_info(r"C:\definitely\not\here\x.bin").is_none());
+    }
+
+    #[test]
+    fn exclude_prefix_does_not_match_sibling() {
+        let keys = prepare_exclude_keys(&[r"D:\models\".to_string()]);
+        assert!(is_excluded(r"D:\models", &keys));
+        assert!(is_excluded(r"d:/models/ollama/weights.gguf", &keys));
+        assert!(!is_excluded(r"D:\models_backup\foo", &keys));
+    }
+
+    #[test]
+    fn parallel_walk_matches_single_thread() {
+        let d = tmpdir("parwalk");
+        for i in 0..12 {
+            let sub = d.join(format!("sub_{i:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            write(&sub.join("a.bin"), 1024);
+            write(&sub.join("b.bin"), 2048);
+        }
+        let path = d.to_string_lossy().to_string();
+        let (single, _) = walk_tree_with_threads(&path, &WalkOptions::default(), 1);
+        let (parallel, _) = walk_tree_with_threads(&path, &WalkOptions::default(), 4);
+        assert_eq!(single.files, parallel.files);
+        assert_eq!(single.dirs, parallel.dirs);
+        assert_eq!(single.bytes, parallel.bytes);
+        std::fs::remove_dir_all(&d).ok();
     }
 }

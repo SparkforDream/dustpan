@@ -3,14 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use agentsweep_core::Report;
 use agentsweep_exec::{Outcome, RunOptions, Status, execute, journal};
 use agentsweep_plan::{Plan, PlanItem, build_plan, digest};
 use agentsweep_scan::{
-    ScanConfig, refine_shared_things, scan_agent_home, scan_browser, scan_frames,
-    scan_global_caches, scan_models, scan_orphan_venvs, scan_projects, scan_temp_dir,
-    scan_worktrees,
+    ScanConfig, filter_excluded_things, refine_shared_things, scan_agent_home, scan_browser,
+    scan_frames, scan_global_caches_with_progress, scan_models, scan_orphan_venvs, scan_projects,
+    scan_temp_dir, scan_worktrees,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -19,6 +20,7 @@ use tauri_plugin_dialog::DialogExt;
 struct AppState {
     report: Mutex<Option<Report>>,
     pending_plan: Mutex<Option<(Plan, String)>>,
+    last_scan_ms: Mutex<Option<u64>>,
 }
 
 impl Default for AppState {
@@ -26,6 +28,7 @@ impl Default for AppState {
         Self {
             report: Mutex::new(None),
             pending_plan: Mutex::new(None),
+            last_scan_ms: Mutex::new(None),
         }
     }
 }
@@ -41,6 +44,16 @@ struct ScanRequest {
     include_temp: bool,
     include_agent_home: bool,
     combo_min_gain: u64,
+    #[serde(default)]
+    exclude_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RuntimeInfoDto {
+    version: &'static str,
+    user_profile: String,
+    os_arch: &'static str,
+    last_scan_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -156,6 +169,7 @@ async fn scan_workspace(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Report, String> {
+    let started_instant = Instant::now();
     let app_clone = app.clone();
     let report = tokio::task::spawn_blocking(move || {
         let mut cfg = ScanConfig::new(req.roots.clone());
@@ -166,106 +180,199 @@ async fn scan_workspace(
         cfg.include_worktrees = req.include_worktrees;
         cfg.include_temp = req.include_temp;
         cfg.combo_min_gain = req.combo_min_gain;
+        cfg.exclude_paths = req.exclude_paths.clone();
 
-        // 按真实启用模块分配贴近实际耗时的权重区间 [start_pct, end_pct]
-        let mut weights: Vec<(&'static str, f32)> = vec![("projects", 28.0)];
-        if cfg.include_caches {
-            weights.push(("caches", 26.0));
-        }
-        weights.push(("shared", 18.0));
-        if req.include_agent_home {
-            weights.push(("agent", 3.0));
-        }
-        if cfg.include_temp {
-            weights.push(("temp", 10.0));
-        }
-        if cfg.include_frames {
-            weights.push(("frames", 8.0));
-        }
-        if cfg.include_models || cfg.include_worktrees {
-            weights.push(("models-git", 5.0));
-        }
-        if cfg.include_browser {
-            weights.push(("browser", 2.0));
-        }
-
-        let total_weight: f32 = weights.iter().map(|(_, w)| *w).sum::<f32>().max(1.0);
-        let total_steps = weights.len();
-        let mut ranges = std::collections::HashMap::<&'static str, (usize, f32, f32)>::new();
-        let mut cursor = 0.0f32;
-        for (idx, (key, w)) in weights.iter().enumerate() {
-            let start = (cursor / total_weight) * 100.0;
-            cursor += *w;
-            let end = (cursor / total_weight) * 100.0;
-            ranges.insert(*key, (idx, start, end));
-        }
-        let emit_key = |key: &'static str, msg: &str| {
-            if let Some(&(idx, s, e)) = ranges.get(key) {
-                emit_stage(&app_clone, key, msg, idx, total_steps, s, e);
-            }
-        };
-
+        let total_steps = 3usize;
         let mut report = Report::new(cfg.roots.clone(), format!("@{}", cfg.now));
 
-        emit_key("projects", "扫描项目与虚拟环境…");
-        let proj = scan_projects(&cfg);
-        report.things.extend(proj.things);
-        report.scanned_dirs = proj.scanned_dirs;
-        report.scanned_files = proj.scanned_files;
-        report.things.extend(scan_orphan_venvs(&cfg));
+        // 阶段 1（0% -> 58%）：项目 + 孤儿虚拟环境 + 开发缓存并发执行，缓存带实时子进度
+        emit_stage(
+            &app_clone,
+            "core-scan",
+            if cfg.include_caches {
+                "并发扫描项目与开发缓存…"
+            } else {
+                "扫描项目与虚拟环境…"
+            },
+            0,
+            total_steps,
+            0.0,
+            58.0,
+        );
 
-        if cfg.include_caches {
-            emit_key("caches", "扫描开发缓存…");
-            let (things, issues) = scan_global_caches(&cfg);
+        let (proj_res, orphan_res, caches_res) = std::thread::scope(|s| {
+            let proj_h = s.spawn(|| scan_projects(&cfg));
+            let orphan_h = s.spawn(|| scan_orphan_venvs(&cfg));
+            let caches_h = cfg.include_caches.then(|| {
+                let app_ref = &app_clone;
+                let cfg_ref = &cfg;
+                s.spawn(move || {
+                    scan_global_caches_with_progress(cfg_ref, |done, total, label| {
+                        let frac = if total == 0 {
+                            1.0
+                        } else {
+                            (done as f32 / total as f32).clamp(0.0, 1.0)
+                        };
+                        let pct_start = (frac * 52.0).min(56.0);
+                        let pct_end = ((frac * 52.0) + 6.0).min(58.0);
+                        emit_stage(
+                            app_ref,
+                            "caches",
+                            &format!("扫描开发缓存 ({done}/{total})：{label}"),
+                            done,
+                            total,
+                            pct_start,
+                            pct_end,
+                        );
+                    })
+                })
+            });
+
+            (
+                proj_h.join().ok(),
+                orphan_h.join().ok(),
+                caches_h.and_then(|h| h.join().ok()),
+            )
+        });
+
+        if let Some(proj) = proj_res {
+            report.things.extend(proj.things);
+            report.scanned_dirs = proj.scanned_dirs;
+            report.scanned_files = proj.scanned_files;
+        }
+        if let Some(orphans) = orphan_res {
+            report.things.extend(orphans);
+        }
+        if let Some((things, issues)) = caches_res {
             report.things.extend(things);
             report.issues.extend(issues);
         }
 
-        emit_key("shared", "核算硬链接共享…");
+        // 阶段 2（58% -> 76%）：硬链接共享记账
+        emit_stage(
+            &app_clone,
+            "shared",
+            "核算硬链接共享…",
+            1,
+            total_steps,
+            58.0,
+            76.0,
+        );
         refine_shared_things(&mut report.things, &cfg);
 
-        if req.include_agent_home {
-            emit_key("agent", "扫描 Agent 数据…");
-            let (things, issues) = scan_agent_home(&cfg);
-            report.things.extend(things);
-            report.issues.extend(issues);
-        }
+        // 阶段 3（76% -> 100%）：其余彼此独立的扫描模块并发执行
+        let extra_total = usize::from(req.include_agent_home)
+            + usize::from(cfg.include_temp)
+            + usize::from(cfg.include_frames)
+            + usize::from(cfg.include_models)
+            + usize::from(cfg.include_worktrees)
+            + usize::from(cfg.include_browser);
 
-        if cfg.include_temp {
-            emit_key("temp", "扫描系统临时文件…");
-            let (things, issues) = scan_temp_dir(&cfg);
-            report.things.extend(things);
-            report.issues.extend(issues);
-        }
+        if extra_total > 0 {
+            emit_stage(
+                &app_clone,
+                "extras",
+                "并发扫描扩展模块（Agent / 临时目录 / 模型 / 媒体）…",
+                2,
+                total_steps,
+                76.0,
+                96.0,
+            );
 
-        if cfg.include_frames {
-            emit_key("frames", "检查渲染帧…");
-            let (things, issues) = scan_frames(&cfg);
-            report.things.extend(things);
-            report.issues.extend(issues);
-        }
+            let done_extras = std::sync::atomic::AtomicUsize::new(0);
+            let prog_lock = Mutex::new(());
+            let emit_extra = |label: &str| {
+                let finished =
+                    done_extras.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if let Ok(_g) = prog_lock.lock() {
+                    let frac = (finished as f32 / extra_total as f32).clamp(0.0, 1.0);
+                    let pct_start = 76.0 + frac * 18.0;
+                    let pct_end = (pct_start + 4.0).min(98.0);
+                    emit_stage(
+                        &app_clone,
+                        "extras",
+                        &format!("已完成扩展项 ({finished}/{extra_total})：{label}"),
+                        finished,
+                        extra_total,
+                        pct_start,
+                        pct_end,
+                    );
+                }
+            };
 
-        if cfg.include_models || cfg.include_worktrees {
-            emit_key("models-git", "扫描模型与 Worktree…");
-            if cfg.include_models {
-                let (things, issues) = scan_models(&cfg);
+            let extra_results = std::thread::scope(|s| {
+                let a_h = req.include_agent_home.then(|| {
+                    let cfg_ref = &cfg;
+                    let cb = &emit_extra;
+                    s.spawn(move || {
+                        let r = scan_agent_home(cfg_ref);
+                        cb("Agent 数据");
+                        r
+                    })
+                });
+                let t_h = cfg.include_temp.then(|| {
+                    let cfg_ref = &cfg;
+                    let cb = &emit_extra;
+                    s.spawn(move || {
+                        let r = scan_temp_dir(cfg_ref);
+                        cb("系统临时文件");
+                        r
+                    })
+                });
+                let f_h = cfg.include_frames.then(|| {
+                    let cfg_ref = &cfg;
+                    let cb = &emit_extra;
+                    s.spawn(move || {
+                        let r = scan_frames(cfg_ref);
+                        cb("渲染帧");
+                        r
+                    })
+                });
+                let m_h = cfg.include_models.then(|| {
+                    let cfg_ref = &cfg;
+                    let cb = &emit_extra;
+                    s.spawn(move || {
+                        let r = scan_models(cfg_ref);
+                        cb("本地模型");
+                        r
+                    })
+                });
+                let w_h = cfg.include_worktrees.then(|| {
+                    let cfg_ref = &cfg;
+                    let cb = &emit_extra;
+                    s.spawn(move || {
+                        let r = scan_worktrees(cfg_ref);
+                        cb("Git Worktree");
+                        r
+                    })
+                });
+                let b_h = cfg.include_browser.then(|| {
+                    let cfg_ref = &cfg;
+                    let cb = &emit_extra;
+                    s.spawn(move || {
+                        let r = scan_browser(cfg_ref);
+                        cb("浏览器历史");
+                        r
+                    })
+                });
+
+                [
+                    a_h.and_then(|h| h.join().ok()),
+                    t_h.and_then(|h| h.join().ok()),
+                    f_h.and_then(|h| h.join().ok()),
+                    m_h.and_then(|h| h.join().ok()),
+                    w_h.and_then(|h| h.join().ok()),
+                    b_h.and_then(|h| h.join().ok()),
+                ]
+            });
+
+            for (things, issues) in extra_results.into_iter().flatten() {
                 report.things.extend(things);
                 report.issues.extend(issues);
             }
-            if cfg.include_worktrees {
-                let (things, issues) = scan_worktrees(&cfg);
-                report.things.extend(things);
-                report.issues.extend(issues);
-            }
         }
 
-        if cfg.include_browser {
-            emit_key("browser", "检查浏览器历史…");
-            let (things, issues) = scan_browser(&cfg);
-            report.things.extend(things);
-            report.issues.extend(issues);
-        }
-
+        report.things = filter_excluded_things(report.things, &cfg.exclude_paths);
         report
             .things
             .sort_by_key(|x| std::cmp::Reverse(x.reclaimable()));
@@ -274,6 +381,10 @@ async fn scan_workspace(
     .await
     .map_err(|e| format!("扫描线程异常：{e}"))?;
 
+    let elapsed_ms = started_instant.elapsed().as_millis() as u64;
+    if let Ok(mut guard) = state.last_scan_ms.lock() {
+        *guard = Some(elapsed_ms);
+    }
     if let Ok(mut guard) = state.report.lock() {
         *guard = Some(report.clone());
     }
@@ -461,6 +572,41 @@ fn default_roots() -> Vec<String> {
 }
 
 #[tauri::command]
+fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfoDto {
+    let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+    let last_scan_ms = state.last_scan_ms.lock().ok().and_then(|g| *g);
+    RuntimeInfoDto {
+        version: env!("CARGO_PKG_VERSION"),
+        user_profile,
+        os_arch: std::env::consts::ARCH,
+        last_scan_ms,
+    }
+}
+
+#[tauri::command]
+fn open_recycle_bin() -> Result<(), String> {
+    Command::new("explorer.exe")
+        .arg("shell:RecycleBinFolder")
+        .spawn()
+        .map_err(|e| format!("无法打开回收站：{e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let allowed = url.starts_with("https://github.com/SparkforDream/dustpan")
+        || url.starts_with("https://space.bilibili.com/");
+    if !allowed {
+        return Err("仅允许打开项目官方链接".to_string());
+    }
+    Command::new("explorer.exe")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| format!("无法打开浏览器：{e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 async fn pick_directory(app: AppHandle) -> Result<Option<String>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |folder| {
@@ -535,6 +681,9 @@ fn main() {
             open_in_explorer,
             default_roots,
             pick_directory,
+            get_runtime_info,
+            open_recycle_bin,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Dustpan 桌面应用失败");

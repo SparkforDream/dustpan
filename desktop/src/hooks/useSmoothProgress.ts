@@ -36,7 +36,7 @@ export function useSmoothProgress(
 
     if (!progress || finishing) return;
 
-    const key = `${progress.stage}:${progress.done_steps}`;
+    const key = `${progress.stage}:${progress.done_steps}:${Math.round(progress.start_pct)}`;
     if (stageKeyRef.current === key) return;
     stageKeyRef.current = key;
 
@@ -44,23 +44,17 @@ export function useSmoothProgress(
     const rawStart = Number.isFinite(progress.start_pct) ? progress.start_pct : 0;
     const rawEnd = Number.isFinite(progress.end_pct)
       ? progress.end_pct
-      : Math.min(100, rawStart + 20);
+      : Math.min(100, rawStart + 18);
 
-    // 把上一阶段没走完的剩余空间，按剩余权重自然匀给后续阶段（彻底杜绝弹射）
-    const remainingWeight = Math.max(1, 100 - rawStart);
-    const stageWeight = Math.max(1, rawEnd - rawStart);
-    const weightShare = Math.min(1, stageWeight / remainingWeight);
-    const remainingVisual = Math.max(0, MAX_ACTIVE_PCT - cur);
-    const allocatedSpan = remainingVisual * weightShare;
-
-    // 本段只柔和巡航到已分配空间的 68% 即自然减速停泊，把余量留给真实完成
-    const cruiseFraction = rawEnd >= 99.5 ? 0.62 : 0.68;
-    const target = Math.min(MAX_ACTIVE_PCT, cur + allocatedSpan * cruiseFraction);
+    // 后端细粒度实时汇报时，直接柔和追踪真实区间，兼顾不弹射与不卡顿
+    const baseline = Math.max(cur, Math.min(MAX_ACTIVE_PCT, rawStart));
+    const span = Math.max(0, Math.min(MAX_ACTIVE_PCT, rawEnd) - baseline);
+    const cruiseFraction = rawEnd >= 98 ? 0.85 : 0.78;
+    const target = Math.min(MAX_ACTIVE_PCT, baseline + span * cruiseFraction);
 
     segmentRef.current = {
-      target,
-      // 根据本段跨度自适应柔和速率，避免大跨度猛冲
-      speed: allocatedSpan > 22 ? 0.34 : 0.48,
+      target: Math.max(cur, target),
+      speed: span > 18 ? 0.65 : 1.15,
     };
   }, [active, finishing, progress]);
 
