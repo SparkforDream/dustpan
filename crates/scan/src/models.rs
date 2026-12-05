@@ -87,7 +87,7 @@ const WEIGHT_EXTENSIONS: &[&str] = &[
 ];
 
 /// 小于这个体积不当模型——几十 MB 的是配置或分片索引。
-const MIN_MODEL_BYTES: u64 = 50_000_000;
+pub(crate) const MIN_MODEL_BYTES: u64 = 50_000_000;
 
 /// 收集某条模型规则对应的去重候选路径（环境变量优先 + 默认位置，应对外迁到 D/E 盘）。
 fn candidate_model_paths(rule: &ModelRule, home: &str) -> Vec<(String, bool)> {
@@ -120,20 +120,24 @@ fn candidate_model_paths(rule: &ModelRule, home: &str) -> Vec<(String, bool)> {
     cands
 }
 
-/// 扫全部模型目录（优先感知环境变量）。
+/// 扫全部模型目录（优先感知环境变量，同时兼容用户自定义额外模型目录）。
 #[must_use]
 pub fn scan_models(cfg: &ScanConfig) -> (Vec<Thing>, Vec<agentsweep_core::Issue>) {
     let home = home_dir();
     let exclude_keys = wfs::prepare_exclude_keys(&cfg.exclude_paths);
     let mut things = Vec::new();
     let issues = Vec::new();
+    let mut seen_dirs: Vec<String> = Vec::new();
 
     for rule in RULES {
         let candidates = candidate_model_paths(rule, &home);
         for (idx, (path, from_env)) in candidates.into_iter().enumerate() {
-            if wfs::is_excluded(&path, &exclude_keys) {
+            if wfs::is_excluded(&path, &exclude_keys)
+                || seen_dirs.iter().any(|existing| wfs::same_dir(existing, &path))
+            {
                 continue;
             }
+            seen_dirs.push(path.clone());
             let opts = wfs::WalkOptions {
                 budget: cfg.budget,
                 collect_files: true,
@@ -156,7 +160,7 @@ pub fn scan_models(cfg: &ScanConfig) -> (Vec<Thing>, Vec<agentsweep_core::Issue>
                 continue;
             }
             let weight_bytes: u64 = weights.iter().map(|f| f.alloc).sum();
-            if weight_bytes < MIN_MODEL_BYTES {
+            if weight_bytes < cfg.min_model_bytes {
                 continue;
             }
 
@@ -228,6 +232,95 @@ pub fn scan_models(cfg: &ScanConfig) -> (Vec<Thing>, Vec<agentsweep_core::Issue>
         }
     }
 
+    // 扫描用户在设置页追加的自定义模型仓（如 ComfyUI / SD / 自定义盘权重目录）
+    for (idx, raw_dir) in cfg.custom_model_dirs.iter().enumerate() {
+        let path = raw_dir.trim().trim_matches('"').to_string();
+        if path.is_empty()
+            || !wfs::is_dir(&path)
+            || wfs::is_excluded(&path, &exclude_keys)
+            || seen_dirs.iter().any(|existing| wfs::same_dir(existing, &path))
+        {
+            continue;
+        }
+        seen_dirs.push(path.clone());
+
+        let opts = wfs::WalkOptions {
+            budget: cfg.budget,
+            collect_files: true,
+            ..Default::default()
+        };
+        let (res, files) = wfs::walk_tree(&path, &opts);
+        let weights: Vec<&wfs::FileInfo> = files
+            .iter()
+            .filter(|f| {
+                std::path::Path::new(&f.path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .is_some_and(|e| WEIGHT_EXTENSIONS.contains(&e.as_str()))
+            })
+            .collect();
+        if weights.is_empty() {
+            continue;
+        }
+        let weight_bytes: u64 = weights.iter().map(|f| f.alloc).sum();
+        if weight_bytes < cfg.min_model_bytes {
+            continue;
+        }
+
+        let recent = res.newest.is_some_and(|t| cfg.now - t < RECENT_SECONDS);
+        let folder_name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("自定义模型目录");
+        let item_id = format!("model:custom:{idx}");
+        let title = format!("自定义模型仓 · {folder_name}");
+
+        let mut item = ReclaimItem {
+            id: item_id.clone(),
+            label: title.clone(),
+            tier: Tier::Yours,
+            bytes: res.bytes,
+            estimate: weight_bytes,
+            estimate_is_lower_bound: false,
+            path: Some(path.clone()),
+            action: Action::Delete {
+                paths: vec![path.clone()],
+            },
+            restore: Some("请自行确认模型来源与重新下载方式".to_string()),
+            reason: "用户在设置中登记的自定义本地模型权重目录".to_string(),
+            preselected: false,
+            confidence: Confidence::High,
+            rule_id: "custom-model-dir".to_string(),
+            warnings: vec![
+                format!(
+                    "共 {} 个权重文件，合计约 {}",
+                    weights.len(),
+                    agentsweep_core::human(weight_bytes)
+                ),
+                "模型要重新下载，不是能本地重建的东西".to_string(),
+            ],
+            covers: Vec::new(),
+        };
+        if recent {
+            item.warnings.push("7 天内有写入".to_string());
+        }
+
+        things.push(Thing {
+            id: item_id,
+            kind: ThingKind::Model,
+            title,
+            path,
+            bytes: res.bytes,
+            last_active: None,
+            activity_source: "文件改动".to_string(),
+            age_days: res.newest.map(|t| ((cfg.now - t) / 86400.0).max(0.0)),
+            detail: Some(format!("{} 个权重文件 · 自定义模型目录", weights.len())),
+            markers: vec!["自定义目录".to_string()],
+            items: vec![item],
+        });
+    }
+
     things.sort_by_key(|x| std::cmp::Reverse(x.reclaimable()));
     (things, issues)
 }
@@ -260,5 +353,31 @@ mod tests {
         for ext in ["gguf", "safetensors", "bin", "pt", "onnx"] {
             assert!(WEIGHT_EXTENSIONS.contains(&ext), "{ext} 应当被认成权重");
         }
+    }
+
+    #[test]
+    fn custom_model_dir_detects_weights_and_never_preselects() {
+        let tmp = std::env::temp_dir().join(format!(
+            "dustpan_custom_model_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("demo.safetensors"), vec![1u8; 8192]).unwrap();
+
+        let mut cfg = ScanConfig::new(vec![]);
+        cfg.min_model_bytes = 1024;
+        cfg.custom_model_dirs = vec![tmp.to_string_lossy().to_string()];
+
+        let (things, _) = scan_models(&cfg);
+        let found = things
+            .iter()
+            .find(|t| t.id.starts_with("model:custom:"))
+            .expect("should detect custom model dir");
+        assert_eq!(found.kind, ThingKind::Model);
+        assert_eq!(found.items[0].tier, Tier::Yours);
+        assert!(!found.items[0].preselected);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

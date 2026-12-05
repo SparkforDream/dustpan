@@ -230,7 +230,7 @@ export async function getRuntimeInfo(): Promise<RuntimeInfo> {
     return invoke<RuntimeInfo>("get_runtime_info");
   }
   return {
-    version: "0.2.0",
+    version: "0.3.0",
     user_profile: "C:\\Users\\Developer",
     os_arch: "x86_64",
     last_scan_ms: null,

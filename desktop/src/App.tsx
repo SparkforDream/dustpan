@@ -8,6 +8,7 @@ import {
   Folder,
   FolderGit2,
   GlobeLock,
+  HardDrive,
   History,
   Layers,
   LayoutDashboard,
@@ -75,8 +76,8 @@ const CATEGORY_META: Record<
     icon: Box,
   },
   agent: {
-    title: "Agent 数据",
-    description: "Claude Code、Codex、DSH 等工具的恢复快照与更新备份，会话与凭据自动隔离。",
+    title: "Agent 与 IDE",
+    description: "Claude Code、Codex、Cursor、VS Code、Windsurf、Trae 等缓存与更新备份，配置、会话与凭据自动隔离。",
     icon: Bot,
   },
   temp: {
@@ -86,8 +87,13 @@ const CATEGORY_META: Record<
   },
   caches: {
     title: "开发缓存",
-    description: "全局包管理器缓存与同卷 NTFS 硬链接共享核算，避免重复计重。",
+    description: "全局包管理器缓存（含 Conda / Gradle / Maven / Go Mod）与同卷 NTFS 硬链接共享核算。",
     icon: Layers,
+  },
+  vhdx: {
+    title: "虚拟磁盘",
+    description: "WSL2 与 Docker Desktop 动态虚拟磁盘 (.vhdx) 占用体检，仅只读指引与一键复制瘦身命令。",
+    icon: HardDrive,
   },
   media: {
     title: "渲染与模型",
@@ -108,19 +114,21 @@ const CATEGORY_META: Record<
 
 const NAV_CATEGORIES: Array<Exclude<NavSection, "overview" | "journal" | "settings">> = [
   "projects",
+  "caches",
+  "vhdx",
   "agent",
   "temp",
-  "caches",
   "media",
   "worktrees",
   "browser",
 ];
 
 const EXCLUDE_STORAGE_KEY = "dustpan-exclude-paths";
+const CUSTOM_MODELS_STORAGE_KEY = "dustpan-custom-model-dirs";
 
-function loadSavedExcludes(): string[] {
+function loadSavedStringList(key: string): string[] {
   try {
-    const raw = localStorage.getItem(EXCLUDE_STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -130,6 +138,14 @@ function loadSavedExcludes(): string[] {
     /* ignore */
   }
   return [];
+}
+
+function loadSavedExcludes(): string[] {
+  return loadSavedStringList(EXCLUDE_STORAGE_KEY);
+}
+
+function loadSavedModelDirs(): string[] {
+  return loadSavedStringList(CUSTOM_MODELS_STORAGE_KEY);
 }
 
 function normMatchPath(p: string): string {
@@ -151,9 +167,11 @@ const DEFAULT_SCAN_REQ: ScanRequest = {
   include_browser: true,
   include_worktrees: true,
   include_temp: true,
+  include_vhdx: true,
   include_agent_home: true,
   combo_min_gain: 1_000_000_000,
   exclude_paths: [],
+  custom_model_dirs: [],
 };
 
 function BrandMark() {
@@ -234,8 +252,10 @@ export default function App() {
   const [scanReq, setScanReq] = useState<ScanRequest>(() => ({
     ...DEFAULT_SCAN_REQ,
     exclude_paths: loadSavedExcludes(),
+    custom_model_dirs: loadSavedModelDirs(),
   }));
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
+  const [lastScanMs, setLastScanMs] = useState<number | null>(null);
   const [report, setReport] = useState<Report | null>(() =>
     nativeMode ? null : PREVIEW_REPORT
   );
@@ -327,6 +347,10 @@ export default function App() {
     setScanReq(next);
     try {
       localStorage.setItem(EXCLUDE_STORAGE_KEY, JSON.stringify(next.exclude_paths));
+      localStorage.setItem(
+        CUSTOM_MODELS_STORAGE_KEY,
+        JSON.stringify(next.custom_model_dirs)
+      );
     } catch {
       /* ignore */
     }
@@ -455,15 +479,21 @@ export default function App() {
         start_pct: 0,
         end_pct: 18,
       });
+      const startedAt = performance.now();
       try {
         const rep = await runScan(req, (p) => setScanProgress(p));
+        const clientElapsed = Math.max(1, Math.round(performance.now() - startedAt));
         setScanFinishing(true);
         await new Promise((r) => setTimeout(r, 220));
         setReport(rep);
+        setLastScanMs(clientElapsed);
         selectPreselectedFromReport(rep);
         setInspected(null);
         getRuntimeInfo()
-          .then(setRuntimeInfo)
+          .then((info) => {
+            setRuntimeInfo(info);
+            if (info.last_scan_ms != null) setLastScanMs(info.last_scan_ms);
+          })
           .catch(() => {});
       } catch (e) {
         setScanError(String(e));
@@ -522,10 +552,36 @@ export default function App() {
     const covered = collectCoveredIds(report);
     for (const t of report.things) {
       const sec = sectionForKind(t.kind);
-      map[sec] = (map[sec] || 0) + thingReclaimable(t, covered);
+      const rec = thingReclaimable(t, covered);
+      const guideOnly =
+        rec === 0
+          ? t.items
+              .filter((it) => it.tier === "guide")
+              .reduce((s, it) => s + it.bytes, 0)
+          : 0;
+      map[sec] = (map[sec] || 0) + (rec > 0 ? rec : guideOnly);
     }
     return map;
   }, [report]);
+
+  const cumulativeFreedBytes = useMemo(
+    () =>
+      journal
+        .filter((e) => e.status === "done")
+        .reduce((sum, e) => sum + (Number.isFinite(e.freed) ? e.freed : 0), 0),
+    [journal]
+  );
+
+  const handleBatchSelect = useCallback((ids: string[], select: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (select) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }, []);
 
   const handleToggleItem = useCallback((item: ReclaimItem) => {
     if (!isExecutableItem(item)) return;
@@ -918,6 +974,8 @@ export default function App() {
                 <OverviewPage
                   report={report}
                   selectedIds={selectedIds}
+                  lastScanMs={lastScanMs ?? runtimeInfo?.last_scan_ms ?? null}
+                  cumulativeFreedBytes={cumulativeFreedBytes}
                   onNavigate={(s) => {
                     setSection(s);
                     setInspected(null);
@@ -940,6 +998,8 @@ export default function App() {
                     onToggleItem={handleToggleItem}
                     onToggleThing={handleToggleThing}
                     onInspect={(thing, item) => setInspected({ thing, item })}
+                    onExcludePath={handleExcludePath}
+                    onBatchSelect={handleBatchSelect}
                   />
                 )}
 

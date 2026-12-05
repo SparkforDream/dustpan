@@ -37,6 +37,8 @@ pub enum ThingKind {
     System,
     /// 大文件
     LargeFile,
+    /// 虚拟磁盘（WSL2 / Docker Desktop `.vhdx`，仅指引）
+    VirtualDisk,
     /// 浏览器
     Browser,
 }

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agentsweep-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agentsweep-core",
  "agentsweep-exec",
@@ -18,14 +18,14 @@ dependencies = [
 
 [[package]]
 name = "agentsweep-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "agentsweep-exec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agentsweep-core",
  "agentsweep-fs",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "agentsweep-fs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "windows-sys",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "agentsweep-index"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agentsweep-fs",
  "serde",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "agentsweep-plan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agentsweep-core",
  "agentsweep-fs",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "agentsweep-scan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agentsweep-core",
  "agentsweep-fs",

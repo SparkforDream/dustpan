@@ -26,6 +26,8 @@ export function sectionForKind(kind: ThingKind): NavSection {
       return "temp";
     case "dev-cache":
       return "caches";
+    case "virtual-disk":
+      return "vhdx";
     case "media":
     case "model":
       return "media";
@@ -132,4 +134,25 @@ export function formatTimestamp(tsSec: number): string {
   const d = new Date(tsSec * 1000);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+export function tierSortOrder(tier: Tier): number {
+  switch (tier) {
+    case "lossless":
+      return 0;
+    case "regenerable":
+      return 1;
+    case "yours":
+      return 2;
+    case "guide":
+      return 3;
+    case "erase":
+      return 4;
+  }
 }

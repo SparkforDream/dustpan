@@ -299,6 +299,42 @@ export const PREVIEW_REPORT: Report = {
         },
       ],
     },
+    {
+      id: "vhdx:ubuntu-24-04",
+      kind: "virtual-disk",
+      title: "WSL2 虚拟磁盘 · Ubuntu-24.04",
+      path: "C:\\Users\\dev\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu24.04LTS\\LocalState",
+      bytes: 38_400_000_000,
+      last_active: null,
+      activity_source: "WSL 注册表",
+      age_days: 3,
+      detail: "仅只读体检 · ext4.vhdx",
+      markers: ["WSL2 VHDX"],
+      items: [
+        {
+          id: "vhdx:ubuntu-24-04:ext4.vhdx",
+          label: "ext4.vhdx 虚拟磁盘瘦身指引",
+          tier: "guide",
+          bytes: 38_400_000_000,
+          estimate: 0,
+          estimate_is_lower_bound: false,
+          path: "C:\\Users\\dev\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu24.04LTS\\LocalState\\ext4.vhdx",
+          action: { kind: "guide" },
+          restore:
+            "wsl --shutdown\nOptimize-VHD -Path \"C:\\Users\\dev\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu24.04LTS\\LocalState\\ext4.vhdx\" -Mode Full",
+          reason:
+            "WSL2 发行版「Ubuntu-24.04」的动态虚拟磁盘 ext4.vhdx 当前占用了 35.8 GB。Linux 内删文件后宿主机 .vhdx 不会自动归还空间，需关闭 WSL 后手动压缩。",
+          preselected: false,
+          confidence: "high",
+          rule_id: "vhdx-wsl2",
+          warnings: [
+            "切勿直接删除 .vhdx 文件，否则会彻底丢失该 WSL 发行版数据。",
+            "执行 wsl --shutdown 前请先保存 WSL 内未提交工作。",
+          ],
+          covers: [],
+        },
+      ],
+    },
   ],
 };
 

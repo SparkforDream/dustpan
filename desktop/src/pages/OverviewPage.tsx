@@ -4,10 +4,13 @@ import {
   Bot,
   Box,
   CheckCircle2,
+  Clock,
   Film,
   FolderGit2,
   GlobeLock,
+  HardDrive,
   Layers,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import type { NavSection, Report } from "../types";
@@ -15,6 +18,7 @@ import {
   collectCoveredIds,
   computeReportStats,
   formatBytes,
+  formatDuration,
   sectionForKind,
   thingReclaimable,
 } from "../utils/format";
@@ -22,6 +26,8 @@ import {
 interface OverviewPageProps {
   report: Report;
   selectedIds: Set<string>;
+  lastScanMs: number | null;
+  cumulativeFreedBytes: number;
   onNavigate: (sec: NavSection) => void;
   onStartPreview: () => void;
 }
@@ -45,15 +51,23 @@ const MODULE_DEFS: Array<{
   {
     section: "caches",
     title: "开发缓存",
-    subtitle: "uv / pnpm / Cargo 与硬链接核算",
+    subtitle: "pnpm / uv / Conda / Cargo / Go 与硬链接核算",
     icon: Layers,
     tone: "var(--accent-amber)",
     bg: "var(--accent-amber-bg)",
   },
   {
+    section: "vhdx",
+    title: "虚拟磁盘",
+    subtitle: "WSL2 / Docker .vhdx 虚胖体检（仅指引）",
+    icon: HardDrive,
+    tone: "var(--accent-violet)",
+    bg: "var(--accent-violet-bg)",
+  },
+  {
     section: "agent",
-    title: "Agent 数据",
-    subtitle: "快照与更新备份",
+    title: "Agent 与 IDE",
+    subtitle: "Claude / Cursor / VS Code / Trae 缓存与快照",
     icon: Bot,
     tone: "var(--accent-violet)",
     bg: "var(--accent-violet-bg)",
@@ -95,6 +109,8 @@ const MODULE_DEFS: Array<{
 export function OverviewPage({
   report,
   selectedIds,
+  lastScanMs,
+  cumulativeFreedBytes,
   onNavigate,
   onStartPreview,
 }: OverviewPageProps) {
@@ -112,15 +128,35 @@ export function OverviewPage({
   const moduleRows = MODULE_DEFS.map((m) => {
     const things = report.things.filter((t) => sectionForKind(t.kind) === m.section);
     const bytes = things.reduce((acc, t) => acc + thingReclaimable(t, covered), 0);
+    const guideBytes = things.reduce(
+      (acc, t) =>
+        acc +
+        t.items
+          .filter((it) => it.tier === "guide")
+          .reduce((s, it) => s + it.bytes, 0),
+      0
+    );
     const itemCount = things.reduce((acc, t) => acc + t.items.length, 0);
-    return { ...m, bytes, itemCount, thingCount: things.length };
+    return {
+      ...m,
+      bytes,
+      guideBytes,
+      displayBytes: bytes > 0 ? bytes : guideBytes,
+      guideOnly: bytes === 0 && guideBytes > 0,
+      itemCount,
+      thingCount: things.length,
+    };
   });
 
   const activeModules = moduleRows
-    .filter((m) => m.bytes > 0 || m.itemCount > 0)
-    .sort((a, b) => b.bytes - a.bytes);
-  const cleanModules = moduleRows.filter((m) => m.bytes === 0 && m.itemCount === 0);
-  const maxBytes = Math.max(1, activeModules[0]?.bytes ?? 1);
+    .filter((m) => m.displayBytes > 0 || m.itemCount > 0)
+    .sort((a, b) => {
+      if (a.guideOnly !== b.guideOnly) return a.guideOnly ? 1 : -1;
+      return b.displayBytes - a.displayBytes;
+    });
+  const cleanModules = moduleRows.filter((m) => m.displayBytes === 0 && m.itemCount === 0);
+  const maxBytes = Math.max(1, ...activeModules.map((m) => m.displayBytes));
+  const scanDurationLabel = formatDuration(lastScanMs);
 
   return (
     <div className="space-y-6 pb-28 max-w-5xl mx-auto">
@@ -142,11 +178,28 @@ export function OverviewPage({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)] num pt-0.5">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-[var(--text-muted)] num pt-0.5">
               <span>
                 {report.scanned_dirs.toLocaleString()} 目录 ·{" "}
                 {report.scanned_files.toLocaleString()} 文件
               </span>
+              {scanDurationLabel && (
+                <span className="inline-flex items-center gap-1 text-[var(--accent-blue)]">
+                  <Clock className="w-3.5 h-3.5" />
+                  耗时 {scanDurationLabel}
+                </span>
+              )}
+              {cumulativeFreedBytes > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate("journal")}
+                  className="inline-flex items-center gap-1 text-[var(--accent-green)] hover:underline cursor-pointer"
+                  title="查看历史清理记录"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  累计已安全释放 {formatBytes(cumulativeFreedBytes)}
+                </button>
+              )}
               {stats.sharedTrappedHintCount > 0 && (
                 <span className="inline-flex items-center gap-1 text-[var(--accent-amber)]">
                   <AlertTriangle className="w-3.5 h-3.5" />
@@ -262,7 +315,7 @@ export function OverviewPage({
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
             {activeModules.map((mod) => {
               const Icon = mod.icon;
-              const ratio = Math.max(4, Math.min(100, (mod.bytes / maxBytes) * 100));
+              const ratio = Math.max(4, Math.min(100, (mod.displayBytes / maxBytes) * 100));
               return (
                 <button
                   key={mod.section}
@@ -292,8 +345,15 @@ export function OverviewPage({
 
                   <div className="space-y-2">
                     <div className="flex items-baseline justify-between gap-2">
-                      <span className="text-lg font-semibold num text-[var(--text-primary)]">
-                        {formatBytes(mod.bytes)}
+                      <span className="flex items-baseline gap-1.5">
+                        <span className="text-lg font-semibold num text-[var(--text-primary)]">
+                          {formatBytes(mod.displayBytes)}
+                        </span>
+                        {mod.guideOnly && (
+                          <span className="text-[10.5px] text-[var(--text-muted)]">
+                            占用 · 仅指引
+                          </span>
+                        )}
                       </span>
                       <span className="text-[11px] text-[var(--text-muted)] num">
                         {mod.itemCount} 项
@@ -302,7 +362,11 @@ export function OverviewPage({
                     <div className="h-1 rounded-full bg-[var(--glass-inset)] overflow-hidden">
                       <div
                         className="h-full rounded-full transition-all duration-500"
-                        style={{ width: `${ratio}%`, background: mod.tone, opacity: 0.78 }}
+                        style={{
+                          width: `${ratio}%`,
+                          background: mod.tone,
+                          opacity: mod.guideOnly ? 0.45 : 0.78,
+                        }}
                       />
                     </div>
                   </div>

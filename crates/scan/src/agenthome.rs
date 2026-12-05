@@ -167,19 +167,108 @@ const AGENTS: &[(&str, &str)] = &[
     (".aider", "Aider"),
 ];
 
+/// Electron / AI IDE 在 AppData 下严格可重建的缓存与日志子目录。
+///
+/// 铁律：绝不列入 `User`（配置/快捷键/globalStorage/workspaceStorage）、
+/// `Local Storage`、`Session Storage`、`IndexedDB`、`Cookies`、`Network`、`extensions`。
+const IDE_SAFE_SUBDIRS: &[(&str, &str, &str)] = &[
+    (
+        "CachedExtensionVSIXs",
+        "插件安装包缓存",
+        "IDE 下载并解压后的旧版 .vsix 插件安装包缓存，已安装插件不受影响",
+    ),
+    (
+        "Cache",
+        "Chromium 页面缓存",
+        "IDE 内置浏览器渲染缓存，下次打开界面自动重建",
+    ),
+    (
+        "Code Cache",
+        "JS / WASM 编译缓存",
+        "IDE 前端脚本字节码编译缓存，下次启动自动重新生成",
+    ),
+    (
+        "GPUCache",
+        "GPU 着色器缓存",
+        "图形管线着色器缓存，删后下次启动自动重建",
+    ),
+    (
+        "DawnGraphiteCache",
+        "WebGPU 图形缓存",
+        "Chromium Dawn Graphite 图形缓存，可安全重建",
+    ),
+    (
+        "DawnWebGPUCache",
+        "WebGPU 着色器缓存",
+        "Chromium Dawn WebGPU 着色器缓存，可安全重建",
+    ),
+    (
+        "logs",
+        "运行日志",
+        "IDE 历史窗口与扩展宿主日志，不影响配置与项目状态",
+    ),
+    (
+        "Crashpad/reports",
+        "崩溃转储报告",
+        "历史崩溃产生的 .dmp 转储文件，排查完即可安全清理",
+    ),
+];
+
+/// 已知的 AI IDE / 编辑器 AppData 根目录（Roaming）与可选更新包目录（Local）。
+struct IdeAppSpec {
+    id: &'static str,
+    name: &'static str,
+    roaming_dir: &'static str,
+    local_updater_rel: Option<&'static str>,
+}
+
+const IDE_APPS: &[IdeAppSpec] = &[
+    IdeAppSpec {
+        id: "cursor-ide",
+        name: "Cursor IDE",
+        roaming_dir: "Cursor",
+        local_updater_rel: Some(r"cursor-updater\pending"),
+    },
+    IdeAppSpec {
+        id: "vscode-ide",
+        name: "VS Code",
+        roaming_dir: "Code",
+        local_updater_rel: None,
+    },
+    IdeAppSpec {
+        id: "windsurf-ide",
+        name: "Windsurf IDE",
+        roaming_dir: "Windsurf",
+        local_updater_rel: Some(r"windsurf-updater\pending"),
+    },
+    IdeAppSpec {
+        id: "trae-ide",
+        name: "Trae IDE",
+        roaming_dir: "Trae",
+        local_updater_rel: None,
+    },
+    IdeAppSpec {
+        id: "trae-cn-ide",
+        name: "Trae CN IDE",
+        roaming_dir: "Trae CN",
+        local_updater_rel: None,
+    },
+];
+
 /// agent 数据里低于这个体积不值得列。
 const MIN_AGENT_BYTES: u64 = 5_000_000;
 
-/// 扫所有已知 agent 数据目录。
+/// 扫所有已知 agent 数据目录与 AI IDE AppData 缓存残留。
 #[must_use]
 pub fn scan_agent_home(cfg: &ScanConfig) -> (Vec<Thing>, Vec<Issue>) {
     let home = crate::caches::home_dir();
+    let exclude_keys = wfs::prepare_exclude_keys(&cfg.exclude_paths);
     let mut things = Vec::new();
     let issues = Vec::new();
 
     for (rel, name) in AGENTS {
         let root = format!("{home}\\{rel}");
-        if !wfs::is_dir(&root) {
+        if !wfs::is_dir(&root) || wfs::is_excluded(&root, &exclude_keys) {
             continue;
         }
 
@@ -194,7 +283,7 @@ pub fn scan_agent_home(cfg: &ScanConfig) -> (Vec<Thing>, Vec<Issue>) {
         for rule in RULES {
             // 规则里的多级路径用 `/` 分隔，转成 Windows 形式
             let path = format!("{root}\\{}", rule.path.replace('/', "\\"));
-            if !wfs::is_dir(&path) {
+            if !wfs::is_dir(&path) || wfs::is_excluded(&path, &exclude_keys) {
                 continue;
             }
             // 保护清单按最后一段判断：`a/sessions` 也要拦
@@ -306,8 +395,142 @@ pub fn scan_agent_home(cfg: &ScanConfig) -> (Vec<Thing>, Vec<Issue>) {
         });
     }
 
+    // 扫描 Cursor / VS Code / Windsurf / Trae 在 AppData 下的纯缓存与更新残留
+    scan_ide_appdata(cfg, &exclude_keys, &mut things);
+
     things.sort_by_key(|x| std::cmp::Reverse(x.reclaimable()));
     (things, issues)
+}
+
+fn scan_ide_appdata(cfg: &ScanConfig, exclude_keys: &[String], things: &mut Vec<Thing>) {
+    let roaming = std::env::var("APPDATA")
+        .ok()
+        .map(|s| s.trim_end_matches(['\\', '/']).to_string());
+    let local = std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|s| s.trim_end_matches(['\\', '/']).to_string());
+
+    let opts = wfs::WalkOptions {
+        budget: cfg.budget,
+        ..Default::default()
+    };
+
+    for spec in IDE_APPS {
+        let mut items = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut newest: Option<f64> = None;
+        let mut display_root: Option<String> = None;
+
+        if let Some(ref appdata) = roaming {
+            let ide_root = format!("{appdata}\\{}", spec.roaming_dir);
+            if wfs::is_dir(&ide_root) && !wfs::is_excluded(&ide_root, exclude_keys) {
+                display_root = Some(ide_root.clone());
+                for &(sub_rel, label, reason) in IDE_SAFE_SUBDIRS {
+                    let sub_path = format!("{ide_root}\\{}", sub_rel.replace('/', "\\"));
+                    if !wfs::is_dir(&sub_path) || wfs::is_excluded(&sub_path, exclude_keys) {
+                        continue;
+                    }
+                    let (res, _) = wfs::walk_tree(&sub_path, &opts);
+                    if res.bytes < MIN_AGENT_BYTES {
+                        continue;
+                    }
+                    total_bytes = total_bytes.saturating_add(res.bytes);
+                    if let Some(t) = res.newest {
+                        newest = Some(newest.map_or(t, |cur| cur.max(t)));
+                    }
+                    let age_days = res.newest.map(|t| ((cfg.now - t) / 86400.0).max(0.0));
+                    let sleeping = age_days.is_some_and(|d| d >= SLEEP_DAYS);
+                    let recent = res.newest.is_some_and(|t| cfg.now - t < RECENT_SECONDS);
+
+                    let slug = sub_rel.replace(['/', ' '], "-").to_lowercase();
+                    let mut item = ReclaimItem {
+                        id: format!("ide:{}:{slug}", spec.id),
+                        label: label.to_string(),
+                        tier: Tier::Regenerable,
+                        bytes: res.bytes,
+                        estimate: res.bytes,
+                        estimate_is_lower_bound: false,
+                        path: Some(sub_path.clone()),
+                        action: Action::Delete {
+                            paths: vec![sub_path],
+                        },
+                        restore: Some("IDE 下次启动或需要时自动重建".to_string()),
+                        reason: reason.to_string(),
+                        preselected: !recent && sleeping,
+                        confidence: Confidence::High,
+                        rule_id: format!("ide-{slug}"),
+                        warnings: Vec::new(),
+                        covers: Vec::new(),
+                    };
+                    if recent {
+                        item.warnings
+                            .push("7 天内有写入，清理前建议先关闭对应编辑器".to_string());
+                    }
+                    items.push(item);
+                }
+            }
+        }
+
+        if let (Some(local_dir), Some(updater_rel)) = (local.as_ref(), spec.local_updater_rel) {
+            let upd_path = format!("{local_dir}\\{updater_rel}");
+            if wfs::is_dir(&upd_path) && !wfs::is_excluded(&upd_path, exclude_keys) {
+                let (res, _) = wfs::walk_tree(&upd_path, &opts);
+                if res.bytes >= MIN_AGENT_BYTES {
+                    total_bytes = total_bytes.saturating_add(res.bytes);
+                    if let Some(t) = res.newest {
+                        newest = Some(newest.map_or(t, |cur| cur.max(t)));
+                    }
+                    let recent = res.newest.is_some_and(|t| cfg.now - t < RECENT_SECONDS);
+                    let mut item = ReclaimItem {
+                        id: format!("ide:{}:updater-pending", spec.id),
+                        label: "待安装更新包残留".to_string(),
+                        tier: Tier::Regenerable,
+                        bytes: res.bytes,
+                        estimate: res.bytes,
+                        estimate_is_lower_bound: false,
+                        path: Some(upd_path.clone()),
+                        action: Action::Delete {
+                            paths: vec![upd_path.clone()],
+                        },
+                        restore: Some("IDE 下次检查更新时会重新拉取".to_string()),
+                        reason: "自动更新器下载的安装包缓存，不影响当前已安装版本".to_string(),
+                        preselected: !recent,
+                        confidence: Confidence::High,
+                        rule_id: "ide-updater-pending".to_string(),
+                        warnings: Vec::new(),
+                        covers: Vec::new(),
+                    };
+                    if recent {
+                        item.warnings
+                            .push("7 天内刚下载，可能正等待下次重启更新".to_string());
+                    }
+                    items.push(item);
+                    if display_root.is_none() {
+                        display_root = Some(upd_path);
+                    }
+                }
+            }
+        }
+
+        if items.is_empty() {
+            continue;
+        }
+        items.sort_by_key(|i| std::cmp::Reverse(i.estimate));
+        let root_path = display_root.unwrap_or_default();
+        things.push(Thing {
+            id: format!("ide:{}", spec.id),
+            kind: ThingKind::AgentData,
+            title: format!("{}（AppData 缓存）", spec.name),
+            path: root_path,
+            bytes: total_bytes,
+            last_active: None,
+            activity_source: "AppData 缓存".to_string(),
+            age_days: newest.map(|t| ((cfg.now - t) / 86400.0).max(0.0)),
+            detail: Some(format!("{} 类安全缓存 · 配置与会话已隔离", items.len())),
+            markers: vec!["AI IDE".to_string()],
+            items,
+        });
+    }
 }
 
 /// 从目录名里解时间戳。解不出返回 `None`。
@@ -406,5 +629,29 @@ mod tests {
     fn reject_non_numeric() {
         assert_eq!(parse_timestamp_name("cache"), None);
         assert_eq!(parse_timestamp_name("v1.2.3"), None);
+    }
+
+    #[test]
+    fn ide_rules_never_touch_user_state() {
+        let forbidden = [
+            "user",
+            "globalstorage",
+            "workspacestorage",
+            "local storage",
+            "session storage",
+            "indexeddb",
+            "cookies",
+            "network",
+            "extensions",
+        ];
+        for &(sub, _, _) in IDE_SAFE_SUBDIRS {
+            let lower = sub.to_lowercase();
+            for bad in forbidden {
+                assert!(
+                    !lower.contains(bad),
+                    "IDE 规则绝不能触碰用户状态目录：{sub}"
+                );
+            }
+        }
     }
 }

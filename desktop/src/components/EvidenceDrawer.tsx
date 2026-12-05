@@ -140,7 +140,7 @@ export function EvidenceDrawer({
             <div className="flex items-center justify-between mb-1.5">
               <span className="text-xs font-medium text-[var(--text-secondary)] flex items-center gap-1.5">
                 <Terminal className="w-3.5 h-3.5 text-[var(--accent-blue)]" />
-                <span>删后如何恢复</span>
+                <span>{item.tier === "guide" ? "推荐处理命令（仅指引）" : "删后如何恢复"}</span>
               </span>
               <button
                 type="button"

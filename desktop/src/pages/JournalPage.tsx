@@ -60,7 +60,7 @@ export function JournalPage({
     const skippedCount = entries.filter((e) => e.status === "skipped").length;
     const lines = [
       "### Dustpan 脱敏诊断摘要",
-      `- 版本：v${runtimeInfo?.version ?? "0.2.0"} (${runtimeInfo?.os_arch ?? "x86_64"})`,
+      `- 版本：v${runtimeInfo?.version ?? "0.3.0"} (${runtimeInfo?.os_arch ?? "x86_64"})`,
       `- 最近扫描耗时：${runtimeInfo?.last_scan_ms != null ? `${(runtimeInfo.last_scan_ms / 1000).toFixed(2)}s` : "未扫描"}`,
       `- 扫描对象：${report ? `${report.things.length} 组 / ${report.scanned_dirs} 目录` : "无"}`,
       `- 清理记录统计：成功 ${doneCount} / 跳过 ${skippedCount} / 失败 ${failedEntries.length}`,

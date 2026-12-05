@@ -1,4 +1,5 @@
 import {
+  Box,
   CheckCircle2,
   ExternalLink,
   EyeOff,
@@ -39,6 +40,7 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const [rootInput, setRootInput] = useState("");
   const [excludeInput, setExcludeInput] = useState("");
+  const [modelDirInput, setModelDirInput] = useState("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<ReleaseCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -79,11 +81,35 @@ export function SettingsPage({
     });
   };
 
+  const addModelDir = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    const norm = clean.toLowerCase();
+    if (scanReq.custom_model_dirs.some((p) => p.toLowerCase() === norm)) return;
+    onChangeScanReq({
+      ...scanReq,
+      custom_model_dirs: [...scanReq.custom_model_dirs, clean],
+    });
+    setModelDirInput("");
+  };
+
+  const handleBrowseModelDir = async () => {
+    const picked = await pickDirectory();
+    if (picked) addModelDir(picked);
+  };
+
+  const removeModelDir = (path: string) => {
+    onChangeScanReq({
+      ...scanReq,
+      custom_model_dirs: scanReq.custom_model_dirs.filter((p) => p !== path),
+    });
+  };
+
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     setUpdateError(null);
     try {
-      const current = runtimeInfo?.version ?? "0.2.0";
+      const current = runtimeInfo?.version ?? "0.3.0";
       const res = await checkLatestRelease(current);
       setUpdateResult(res);
     } catch (e) {
@@ -94,7 +120,10 @@ export function SettingsPage({
   };
 
   const toggleFlag = (
-    key: keyof Omit<ScanRequest, "roots" | "combo_min_gain" | "exclude_paths">
+    key: keyof Omit<
+      ScanRequest,
+      "roots" | "combo_min_gain" | "exclude_paths" | "custom_model_dirs"
+    >
   ) => {
     onChangeScanReq({ ...scanReq, [key]: !scanReq[key] });
   };
@@ -256,17 +285,78 @@ export function SettingsPage({
         </div>
       </section>
 
+      {/* 自定义本地模型仓 */}
+      <section className="glass-card rounded-2xl p-5 space-y-3">
+        <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+          <Box className="w-4 h-4 text-[var(--accent-violet)]" />
+          <span>自定义模型目录（如 ComfyUI / SD / 自定义盘权重）</span>
+        </div>
+        <p className="text-xs text-[var(--text-muted)]">
+          除 Ollama / HuggingFace / ModelScope / LM Studio / Torch Hub 之外，可在此追加外置或自定义本地权重目录。模型项永远默认不预选。
+        </p>
+        {scanReq.custom_model_dirs.length === 0 ? (
+          <div className="text-xs text-[var(--text-muted)] py-1">
+            当前未添加额外模型目录。
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {scanReq.custom_model_dirs.map((p) => (
+              <span
+                key={p}
+                className="glass-pill px-3 py-1.5 rounded-full text-xs mono text-[var(--text-primary)] flex items-center gap-2"
+              >
+                <span>{p}</span>
+                <button
+                  type="button"
+                  onClick={() => removeModelDir(p)}
+                  aria-label={`移除自定义模型目录 ${p}`}
+                  className="text-[var(--text-muted)] hover:text-[var(--accent-rose)] cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <div className="flex items-center gap-2 max-w-xl">
+          <input
+            type="text"
+            value={modelDirInput}
+            onChange={(e) => setModelDirInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && addModelDir(modelDirInput)}
+            placeholder="例如 D:\ComfyUI\models\checkpoints"
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] flex-1 outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => addModelDir(modelDirInput)}
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+          >
+            添加
+          </button>
+          <button
+            type="button"
+            onClick={handleBrowseModelDir}
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--accent-blue)] flex items-center gap-1.5 cursor-pointer"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>浏览…</span>
+          </button>
+        </div>
+      </section>
+
       {/* 扫描模块开关 */}
       <section className="glass-card rounded-2xl p-5 space-y-3">
         <div className="text-sm font-semibold text-[var(--text-primary)]">启用的扫描器模块</div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
           {(
             [
-              ["include_agent_home", "Agent 数据目录 (.dsh / .claude / .codex)"],
+              ["include_agent_home", "Agent 与 AI IDE 缓存 (.claude / Cursor / VS Code / Windsurf / Trae)"],
+              ["include_vhdx", "WSL2 / Docker Desktop 虚拟磁盘体检（仅只读指引）"],
               ["include_temp", "系统 Temp 目录残留（重复产物与安装包）"],
-              ["include_caches", "全局开发缓存与 NTFS 硬链接共享记账"],
+              ["include_caches", "全局开发缓存（含 Conda / Gradle / Maven / Go Mod）"],
               ["include_frames", "渲染帧序列（ffprobe + 内置 MP4 帧数核验）"],
-              ["include_models", "本地模型权重（Ollama / HuggingFace，永不预选）"],
+              ["include_models", "本地模型权重（含自定义目录，永不预选）"],
               ["include_worktrees", "Git Worktree 与已合并分支"],
               ["include_browser", "浏览器痕迹（隐私用途，永不预选）"],
             ] as const
@@ -313,7 +403,7 @@ export function SettingsPage({
           <div className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] space-y-0.5">
             <div className="text-[11px] text-[var(--text-muted)]">当前版本与许可</div>
             <div className="mono text-[var(--text-primary)] font-medium">
-              Dustpan v{runtimeInfo?.version ?? "0.2.0"} ({runtimeInfo?.os_arch ?? "x86_64"}) · GNU AGPL-3.0
+              Dustpan v{runtimeInfo?.version ?? "0.3.0"} ({runtimeInfo?.os_arch ?? "x86_64"}) · GNU AGPL-3.0
             </div>
           </div>
           <div className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] space-y-0.5">

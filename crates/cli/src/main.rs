@@ -42,7 +42,10 @@ struct Opts {
     caches: bool,
     worktrees: bool,
     temp: bool,
+    vhdx: bool,
     agent_home: bool,
+    exclude_paths: Vec<String>,
+    custom_model_dirs: Vec<String>,
 }
 
 impl Default for Opts {
@@ -66,7 +69,10 @@ impl Default for Opts {
             caches: false,
             worktrees: false,
             temp: false,
+            vhdx: false,
             agent_home: false,
+            exclude_paths: Vec::new(),
+            custom_model_dirs: Vec::new(),
         }
     }
 }
@@ -86,9 +92,27 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--caches" => o.caches = true,
             "--worktrees" => o.worktrees = true,
             "--temp" => o.temp = true,
+            "--vhdx" => o.vhdx = true,
+            "--all" => {
+                o.caches = true;
+                o.models = true;
+                o.frames = true;
+                o.browser = true;
+                o.worktrees = true;
+                o.temp = true;
+                o.vhdx = true;
+            }
             "--agent-home" => o.agent_home = true,
             "-h" | "--help" => return Err(help_text()),
-            "--out" | "--plan" | "--apply" | "--digest" | "--select" | "--only" | "--max-age" => {
+            "--out"
+            | "--plan"
+            | "--apply"
+            | "--digest"
+            | "--select"
+            | "--only"
+            | "--max-age"
+            | "--exclude"
+            | "--model-dir" => {
                 let v = args
                     .get(i + 1)
                     .ok_or_else(|| format!("{a} 需要一个值"))?
@@ -100,6 +124,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     "--digest" => o.digest = Some(v),
                     "--select" => o.select.extend(v.split(',').map(str::to_string)),
                     "--only" => o.only.extend(v.split(',').map(str::to_string)),
+                    "--exclude" => o.exclude_paths.push(v),
+                    "--model-dir" => o.custom_model_dirs.push(v),
                     "--max-age" => {
                         o.max_age = v.parse().map_err(|_| format!("--max-age 要数字：{v}"))?
                     }
@@ -143,7 +169,11 @@ fn help_text() -> String {
        --browser      浏览器痕迹（隐私用途，永不预选）\n\
        --worktrees    git worktree 与分支\n\
        --temp         纳入系统 Temp 目录残留（重复产物/安装包/超期目录）\n\
-       --agent-home   只扫 agent 数据目录\n\
+       --vhdx         体检 WSL2 / Docker Desktop 虚拟磁盘（仅指引）\n\
+       --all          一次开启除 agent-home 外的全部扫描维度\n\
+       --exclude <路径>   加入排除目录白名单（可多次传入）\n\
+       --model-dir <路径> 追加自定义本地模型目录（可多次传入）\n\
+       --agent-home   只扫 agent 与 AI IDE 数据目录\n\
      \n\
      输出：\n\
        --json         输出 JSON\n\
@@ -194,7 +224,10 @@ fn run(args: &[String]) -> Result<(), String> {
     cfg.include_browser = o.browser;
     cfg.include_worktrees = o.worktrees;
     cfg.include_temp = o.temp;
+    cfg.include_vhdx = o.vhdx;
     cfg.agent_home = o.agent_home;
+    cfg.exclude_paths = o.exclude_paths.clone();
+    cfg.custom_model_dirs = o.custom_model_dirs.clone();
 
     let started = std::time::Instant::now();
     let report = scan(&cfg);

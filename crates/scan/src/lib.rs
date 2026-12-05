@@ -30,6 +30,7 @@ mod combo;
 mod frames;
 mod models;
 mod tempdir;
+mod vhdx;
 mod worktrees;
 
 pub use agenthome::{parse_timestamp_name, scan_agent_home};
@@ -42,6 +43,7 @@ pub use combo::{
 pub use frames::scan_frames;
 pub use models::scan_models;
 pub use tempdir::{default_temp_dir, scan_temp_dir};
+pub use vhdx::{MIN_VHDX_BYTES, parse_lxss_registry, scan_vhdx};
 pub use worktrees::{Class, classify_branch, scan_worktrees};
 
 use agentsweep_core::{
@@ -95,10 +97,16 @@ pub struct ScanConfig {
     pub include_worktrees: bool,
     /// 纳入系统 Temp 目录残留。
     pub include_temp: bool,
+    /// 纳入 WSL2 / Docker Desktop 虚拟磁盘只读体检（Tier::Guide）。
+    pub include_vhdx: bool,
     /// 自定义 Temp 目录路径（测试注入用，`None` 用系统默认）。
     pub temp_dir: Option<String>,
     /// Temp 条目最小列出体积，测试可调小。
     pub min_temp_bytes: u64,
+    /// 虚拟磁盘最小列出体积，测试可调小。
+    pub min_vhdx_bytes: u64,
+    /// 模型权重最小列出体积，测试可调小。
+    pub min_model_bytes: u64,
     /// 渲染帧候选目录图片字节门槛，测试可调小。
     pub min_frame_image_bytes: u64,
     /// 渲染帧序列最小体积门槛，测试可调小。
@@ -107,6 +115,8 @@ pub struct ScanConfig {
     pub agent_home: bool,
     /// 用户配置的排除目录（白名单），命中及其子目录均跳过扫描与展示。
     pub exclude_paths: Vec<String>,
+    /// 用户在设置中追加的自定义本地模型目录。
+    pub custom_model_dirs: Vec<String>,
 }
 
 impl ScanConfig {
@@ -126,12 +136,16 @@ impl ScanConfig {
             include_browser: false,
             include_worktrees: false,
             include_temp: false,
+            include_vhdx: false,
             temp_dir: None,
             min_temp_bytes: MIN_LIST_BYTES,
+            min_vhdx_bytes: vhdx::MIN_VHDX_BYTES,
+            min_model_bytes: models::MIN_MODEL_BYTES,
             min_frame_image_bytes: frames::MIN_IMAGE_BYTES,
             min_frame_sequence_bytes: frames::MIN_SEQUENCE_BYTES,
             agent_home: false,
             exclude_paths: Vec::new(),
+            custom_model_dirs: Vec::new(),
         }
     }
 }
@@ -513,13 +527,14 @@ pub fn scan(cfg: &ScanConfig) -> Report {
         refine_shared_things(&mut report.things, cfg);
     }
 
-    // 第二批并行：模型 / 渲染帧 / 浏览器 / worktrees / temp / agent_home 彼此无依赖
+    // 第二批并行：模型 / 渲染帧 / 浏览器 / worktrees / temp / vhdx / agent_home 彼此无依赖
     let extras = std::thread::scope(|s| {
         let m_h = cfg.include_models.then(|| s.spawn(|| scan_models(cfg)));
         let f_h = cfg.include_frames.then(|| s.spawn(|| scan_frames(cfg)));
         let b_h = cfg.include_browser.then(|| s.spawn(|| scan_browser(cfg)));
         let w_h = cfg.include_worktrees.then(|| s.spawn(|| scan_worktrees(cfg)));
         let t_h = cfg.include_temp.then(|| s.spawn(|| scan_temp_dir(cfg)));
+        let v_h = cfg.include_vhdx.then(|| s.spawn(|| scan_vhdx(cfg)));
         let a_h = cfg.agent_home.then(|| s.spawn(|| scan_agent_home(cfg)));
 
         [
@@ -528,6 +543,7 @@ pub fn scan(cfg: &ScanConfig) -> Report {
             b_h.and_then(|h| h.join().ok()),
             w_h.and_then(|h| h.join().ok()),
             t_h.and_then(|h| h.join().ok()),
+            v_h.and_then(|h| h.join().ok()),
             a_h.and_then(|h| h.join().ok()),
         ]
     });

@@ -8,6 +8,7 @@ export type ThingKind =
   | "model"
   | "system"
   | "large-file"
+  | "virtual-disk"
   | "browser";
 
 export type Tier = "lossless" | "regenerable" | "yours" | "guide" | "erase";
@@ -79,9 +80,11 @@ export interface ScanRequest {
   include_browser: boolean;
   include_worktrees: boolean;
   include_temp: boolean;
+  include_vhdx: boolean;
   include_agent_home: boolean;
   combo_min_gain: number;
   exclude_paths: string[];
+  custom_model_dirs: string[];
 }
 
 export interface RuntimeInfo {
@@ -164,6 +167,7 @@ export type NavSection =
   | "agent"
   | "temp"
   | "caches"
+  | "vhdx"
   | "media"
   | "worktrees"
   | "browser"

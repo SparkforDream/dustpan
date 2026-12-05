@@ -172,6 +172,54 @@ const RULES: &[CacheRule] = &[
         restore: Some("dotnet restore 会重新下载"),
         reason: "NuGet 的全局包目录",
     },
+    CacheRule {
+        id: "conda-pkgs",
+        label: "Conda / Mamba 包缓存",
+        env_vars: &[("CONDA_PKGS_DIRS", ""), ("MAMBA_ROOT_PREFIX", "pkgs")],
+        locate: None,
+        rel: r".conda\pkgs",
+        rel_fallback: Some(r"anaconda3\pkgs"),
+        prune: Some(&["conda", "clean", "--packages", "--tarballs", "--yes"]),
+        prune_is_partial: true,
+        restore: Some("下次 conda / mamba 装包会重新下载"),
+        reason: "Conda / Mamba 下载压缩包与解压缓存，清理未引用项不影响已有虚拟环境",
+    },
+    CacheRule {
+        id: "gradle-cache",
+        label: "Gradle 依赖缓存",
+        env_vars: &[("GRADLE_USER_HOME", "caches")],
+        locate: None,
+        rel: r".gradle\caches",
+        rel_fallback: None,
+        prune: None,
+        prune_is_partial: false,
+        restore: Some("下次 Gradle 构建会自动重新下载依赖"),
+        reason: "Gradle 全局依赖与构建缓存，没有独立全局清理子命令",
+    },
+    CacheRule {
+        id: "maven-repo",
+        label: "Maven 本地仓库",
+        env_vars: &[],
+        locate: None,
+        rel: r".m2\repository",
+        rel_fallback: None,
+        prune: None,
+        prune_is_partial: false,
+        restore: Some("下次 mvn 构建会自动重新下载依赖"),
+        reason: "Maven 本地依赖仓库，删后下次构建重新拉取",
+    },
+    CacheRule {
+        id: "go-mod-cache",
+        label: "Go 模块缓存",
+        env_vars: &[("GOMODCACHE", ""), ("GOPATH", r"pkg\mod")],
+        locate: Some(&["go", "env", "GOMODCACHE"]),
+        rel: r"go\pkg\mod",
+        rel_fallback: None,
+        prune: Some(&["go", "clean", "-modcache"]),
+        prune_is_partial: false,
+        restore: Some("下次 go mod download / go build 会重新拉取"),
+        reason: "Go 模块下载缓存，用 go clean -modcache 可自动处理只读权限",
+    },
 ];
 
 /// 扫全部全局缓存（并发探测 + 多线程目录遍历）。
@@ -411,17 +459,24 @@ fn scan_one_cache_rule(
 fn locate(rule: &CacheRule, home: &str) -> (Option<String>, LocateSource) {
     for &(var_name, sub) in rule.env_vars {
         if let Ok(raw) = std::env::var(var_name) {
-            let trimmed = raw.trim().trim_matches('"');
-            if !trimmed.is_empty() {
-                let candidate = if sub.is_empty() {
-                    trimmed.to_string()
-                } else {
-                    format!("{}\\{sub}", trimmed.trim_end_matches(['\\', '/']))
-                };
-                if wfs::is_dir(&candidate) {
-                    return (Some(candidate), LocateSource::Env);
+            for part in raw.split(';') {
+                let trimmed = part.trim().trim_matches('"');
+                if !trimmed.is_empty() {
+                    let candidate = if sub.is_empty() {
+                        trimmed.to_string()
+                    } else {
+                        format!("{}\\{sub}", trimmed.trim_end_matches(['\\', '/']))
+                    };
+                    if wfs::is_dir(&candidate) {
+                        return (Some(candidate), LocateSource::Env);
+                    }
                 }
             }
+        }
+    }
+    if rule.id == "conda-pkgs" {
+        if let Some(p) = locate_conda_pkgs_from_install(home) {
+            return (Some(p), LocateSource::Env);
         }
     }
     if let Some(argv) = rule.locate {
@@ -462,6 +517,46 @@ fn ask_tool_in(argv: &[&str], cwd: &str) -> Option<String> {
 
 fn command_exists(name: &str) -> bool {
     wfs::tool_exists(name)
+}
+
+/// 零子进程探测 Anaconda / Miniconda / Miniforge 安装根目录下的 `pkgs` 缓存。
+fn locate_conda_pkgs_from_install(home: &str) -> Option<String> {
+    let mut roots: Vec<String> = Vec::new();
+    // 1. CONDA_EXE（如 D:\anaconda\Scripts\conda.exe -> D:\anaconda\pkgs）
+    if let Ok(exe) = std::env::var("CONDA_EXE") {
+        let p = std::path::Path::new(exe.trim().trim_matches('"'));
+        if let Some(base) = p.parent().and_then(|d| d.parent()) {
+            roots.push(base.join("pkgs").to_string_lossy().to_string());
+        }
+    }
+    // 2. PATH 上的 conda 可执行文件反推根目录
+    if let Some(resolved) = wfs::resolve_tool("conda") {
+        if let Some(first) = resolved.first() {
+            let p = std::path::Path::new(first);
+            if let Some(base) = p.parent().and_then(|d| d.parent()) {
+                roots.push(base.join("pkgs").to_string_lossy().to_string());
+            }
+        }
+    }
+    // 3. 常见 Windows Conda 发行版安装位置
+    for rel in [
+        r"miniconda3\pkgs",
+        r"miniforge3\pkgs",
+        r"AppData\Local\anaconda3\pkgs",
+        r"AppData\Local\miniconda3\pkgs",
+    ] {
+        roots.push(format!("{home}\\{rel}"));
+    }
+    for abs in [
+        r"C:\ProgramData\anaconda3\pkgs",
+        r"C:\ProgramData\miniconda3\pkgs",
+        r"D:\anaconda\pkgs",
+        r"D:\anaconda3\pkgs",
+        r"D:\miniconda3\pkgs",
+    ] {
+        roots.push(abs.to_string());
+    }
+    roots.into_iter().find(|p| wfs::is_dir(p))
 }
 
 pub(crate) fn home_dir() -> String {

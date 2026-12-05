@@ -11,7 +11,7 @@ use agentsweep_plan::{Plan, PlanItem, build_plan, digest};
 use agentsweep_scan::{
     ScanConfig, filter_excluded_things, refine_shared_things, scan_agent_home, scan_browser,
     scan_frames, scan_global_caches_with_progress, scan_models, scan_orphan_venvs, scan_projects,
-    scan_temp_dir, scan_worktrees,
+    scan_temp_dir, scan_vhdx, scan_worktrees,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -33,6 +33,10 @@ impl Default for AppState {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ScanRequest {
     roots: Vec<String>,
@@ -42,10 +46,14 @@ struct ScanRequest {
     include_browser: bool,
     include_worktrees: bool,
     include_temp: bool,
+    #[serde(default = "default_true")]
+    include_vhdx: bool,
     include_agent_home: bool,
     combo_min_gain: u64,
     #[serde(default)]
     exclude_paths: Vec<String>,
+    #[serde(default)]
+    custom_model_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -179,8 +187,10 @@ async fn scan_workspace(
         cfg.include_browser = req.include_browser;
         cfg.include_worktrees = req.include_worktrees;
         cfg.include_temp = req.include_temp;
+        cfg.include_vhdx = req.include_vhdx;
         cfg.combo_min_gain = req.combo_min_gain;
         cfg.exclude_paths = req.exclude_paths.clone();
+        cfg.custom_model_dirs = req.custom_model_dirs.clone();
 
         let total_steps = 3usize;
         let mut report = Report::new(cfg.roots.clone(), format!("@{}", cfg.now));
@@ -263,6 +273,7 @@ async fn scan_workspace(
         // 阶段 3（76% -> 100%）：其余彼此独立的扫描模块并发执行
         let extra_total = usize::from(req.include_agent_home)
             + usize::from(cfg.include_temp)
+            + usize::from(cfg.include_vhdx)
             + usize::from(cfg.include_frames)
             + usize::from(cfg.include_models)
             + usize::from(cfg.include_worktrees)
@@ -272,7 +283,7 @@ async fn scan_workspace(
             emit_stage(
                 &app_clone,
                 "extras",
-                "并发扫描扩展模块（Agent / 临时目录 / 模型 / 媒体）…",
+                "并发扫描扩展模块（Agent & IDE / 虚拟磁盘 / 临时目录 / 模型）…",
                 2,
                 total_steps,
                 76.0,
@@ -319,6 +330,15 @@ async fn scan_workspace(
                         r
                     })
                 });
+                let v_h = cfg.include_vhdx.then(|| {
+                    let cfg_ref = &cfg;
+                    let cb = &emit_extra;
+                    s.spawn(move || {
+                        let r = scan_vhdx(cfg_ref);
+                        cb("WSL2 / Docker 虚拟磁盘");
+                        r
+                    })
+                });
                 let f_h = cfg.include_frames.then(|| {
                     let cfg_ref = &cfg;
                     let cb = &emit_extra;
@@ -359,6 +379,7 @@ async fn scan_workspace(
                 [
                     a_h.and_then(|h| h.join().ok()),
                     t_h.and_then(|h| h.join().ok()),
+                    v_h.and_then(|h| h.join().ok()),
                     f_h.and_then(|h| h.join().ok()),
                     m_h.and_then(|h| h.join().ok()),
                     w_h.and_then(|h| h.join().ok()),
