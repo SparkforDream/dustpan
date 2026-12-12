@@ -6,11 +6,17 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use agentsweep_core::Report;
-use agentsweep_exec::{Outcome, RunOptions, Status, execute, journal};
+use agentsweep_exec::{
+    Outcome, RunOptions, Status, execute,
+    history::{self, ScanDiff},
+    journal,
+    vhdx_compact::{self, VhdxCompactProbe, VhdxCompactResult},
+};
 use agentsweep_plan::{Plan, PlanItem, build_plan, digest};
 use agentsweep_scan::{
-    ScanConfig, filter_excluded_things, refine_shared_things, scan_agent_home, scan_browser,
-    scan_frames, scan_global_caches_with_progress, scan_models, scan_orphan_venvs, scan_projects,
+    ScanConfig, default_custom_rules_path, ensure_sample_rules_file, filter_excluded_things,
+    refine_shared_things, scan_agent_home, scan_browser, scan_custom_rules, scan_frames,
+    scan_global_caches_with_progress, scan_models, scan_orphan_venvs, scan_projects,
     scan_temp_dir, scan_vhdx, scan_worktrees,
 };
 use serde::{Deserialize, Serialize};
@@ -21,6 +27,7 @@ struct AppState {
     report: Mutex<Option<Report>>,
     pending_plan: Mutex<Option<(Plan, String)>>,
     last_scan_ms: Mutex<Option<u64>>,
+    last_diff: Mutex<Option<ScanDiff>>,
 }
 
 impl Default for AppState {
@@ -29,6 +36,7 @@ impl Default for AppState {
             report: Mutex::new(None),
             pending_plan: Mutex::new(None),
             last_scan_ms: Mutex::new(None),
+            last_diff: Mutex::new(None),
         }
     }
 }
@@ -375,6 +383,7 @@ async fn scan_workspace(
                         r
                     })
                 });
+                let c_h = s.spawn(|| scan_custom_rules(&cfg));
 
                 [
                     a_h.and_then(|h| h.join().ok()),
@@ -384,6 +393,7 @@ async fn scan_workspace(
                     m_h.and_then(|h| h.join().ok()),
                     w_h.and_then(|h| h.join().ok()),
                     b_h.and_then(|h| h.join().ok()),
+                    c_h.join().ok(),
                 ]
             });
 
@@ -403,8 +413,12 @@ async fn scan_workspace(
     .map_err(|e| format!("扫描线程异常：{e}"))?;
 
     let elapsed_ms = started_instant.elapsed().as_millis() as u64;
+    let diff = history::record_and_diff(&report);
     if let Ok(mut guard) = state.last_scan_ms.lock() {
         *guard = Some(elapsed_ms);
+    }
+    if let Ok(mut guard) = state.last_diff.lock() {
+        *guard = Some(diff);
     }
     if let Ok(mut guard) = state.report.lock() {
         *guard = Some(report.clone());
@@ -628,6 +642,40 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_last_scan_diff(state: State<'_, AppState>) -> Option<ScanDiff> {
+    state.last_diff.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+async fn probe_vhdx_compact_cmd(path: String) -> Result<VhdxCompactProbe, String> {
+    tokio::task::spawn_blocking(move || vhdx_compact::probe_vhdx_compact(&path))
+        .await
+        .map_err(|e| format!("虚拟磁盘预检线程异常：{e}"))
+}
+
+#[tauri::command]
+async fn run_vhdx_compact_cmd(path: String) -> Result<VhdxCompactResult, String> {
+    tokio::task::spawn_blocking(move || vhdx_compact::run_vhdx_compact(&path))
+        .await
+        .map_err(|e| format!("虚拟磁盘压缩线程异常：{e}"))
+}
+
+#[tauri::command]
+fn get_custom_rules_path() -> String {
+    default_custom_rules_path()
+}
+
+#[tauri::command]
+fn open_custom_rules_file() -> Result<String, String> {
+    let path = ensure_sample_rules_file()?;
+    Command::new("notepad.exe")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| format!("无法打开外部规则文件：{e}"))?;
+    Ok(path)
+}
+
+#[tauri::command]
 async fn pick_directory(app: AppHandle) -> Result<Option<String>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |folder| {
@@ -703,6 +751,11 @@ fn main() {
             default_roots,
             pick_directory,
             get_runtime_info,
+            get_last_scan_diff,
+            probe_vhdx_compact_cmd,
+            run_vhdx_compact_cmd,
+            get_custom_rules_path,
+            open_custom_rules_file,
             open_recycle_bin,
             open_external_url,
         ])

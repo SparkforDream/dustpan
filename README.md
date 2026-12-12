@@ -58,12 +58,12 @@ Dustpan 围绕 **只读先行、证据可视、安全分级、二次确认** 四
 
 ## 下载与安装
 
-前往 **[GitHub Releases](https://github.com/SparkforDream/dustpan/releases/latest)** 获取最新版本（Windows 10 / 11 x64，需系统内置 Microsoft Edge WebView2 Runtime）：
+前往 **[GitHub Releases](https://github.com/SparkforDream/dustpan/releases/latest)** 获取最新版本（Windows 10 / 11 x64，需系统内置 Microsoft Edge WebView2 Runtime）；国内用户也可通过 **[蓝奏云分流](https://wwblz.lanzouu.com/b01i62h0hi)**（提取码：`11`）免梯子直接下载：
 
 | 分发包 | 推荐场景 | 说明 |
 | --- | --- | --- |
-| **`Dustpan_0.3.0_x64-setup.exe`** | **一键安装（推荐）** | 中文安装向导（内嵌 GNU AGPL-3.0 协议），安装到当前用户目录，自动创建桌面与开始菜单快捷方式，支持从 Windows 设置标准卸载；启动应用时自动请求管理员权限 |
-| **`Dustpan_0.3.0_x64-portable.zip`** | **绿色便携版** | 解压即用，内置桌面端 `dustpan.exe`（启动自动请求管理员权限）与命令行工具 `agentsweep.exe` |
+| **`Dustpan_0.4.0_x64-setup.exe`** | **一键安装（推荐）** | 中文安装向导（内嵌 GNU AGPL-3.0 协议），安装到当前用户目录，自动创建桌面与开始菜单快捷方式，支持从 Windows 设置标准卸载；启动应用时自动请求管理员权限 |
+| **`Dustpan_0.4.0_x64-portable.zip`** | **绿色便携版** | 解压即用，内置桌面端 `dustpan.exe`（启动自动请求管理员权限）与命令行工具 `agentsweep.exe` |
 | **`SHA256SUMS.txt`** | **完整性校验** | 对应发布文件的 SHA-256 校验值 |
 
 ---
@@ -199,6 +199,7 @@ cargo test --workspace --lib --bins --test scan_tests
 
 ## 版本记录
 
+- **[`v0.4.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.4.0)**：新增 WSL2 / Docker 虚拟磁盘引导式无损压缩向导（自动检测运行实例，匹配 Pro 版 `Optimize-VHD` 或家庭版 `diskpart` 只读压缩，绝不删除原 `.vhdx`）；新增本地脱敏空间快照与暴涨大户 Diff 追踪（记录最近 30 次扫描变化，CLI 同步支持）；新增声明式外部规则扩展 `%LOCALAPPDATA%\Dustpan\rules.toml`（敏感目录硬拦截、强制永不预选）；新增多工作区扫描预设与二期缓存识别（Playwright、Puppeteer、Poetry、Flutter Pub、Gradle Wrapper、Kiro IDE 与 JetBrains 旧版缓存）；补齐 Scoop / Winget 分发清单模板、GitHub Issue 模板与 `CONTRIBUTING.md`。
 - **[`v0.3.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.3.0)**：新增 WSL2 / Docker Desktop 虚拟磁盘（`.vhdx`）只读体检与一键复制瘦身指引；开发缓存扩展至 Conda/Mamba `pkgs`、Gradle、Maven 与 Go Module Cache，支持自定义本地模型仓；新增 Cursor / VS Code / Windsurf / Trae 的 AppData 安全缓存扫描（硬规则隔离配置与会话）；分类页支持按体积/闲置/安全等级排序、批量快选与行内快捷定位/忽略，总览页新增扫描耗时与历史累计释放战绩。
 - **[`v0.2.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.2.0)**：全面重构底层文件系统遍历引擎（零额外系统调用 NTFS 元数据直读 + 多线程并发调度 + 纯 Rust 内存工具解析），开发缓存全量扫描提速 **15x–23x**；新增目录白名单（忽略列表）、主流 AI/开发环境变量感知、清理后 0ms 增量刷新、一键回收站、脱敏诊断摘要与轻量版本更新检查，NSIS 安装包同步内嵌 GNU AGPL-3.0。
 - **[`v0.1.1`](https://github.com/SparkforDream/dustpan/releases/tag/v0.1.1)**：底层删除引擎升级为 Windows 原生进程内 COM `IFileOperation` 分块批量移入回收站（彻底消除 PowerShell 非交互式报错与中文乱码）、双击启动自动请求管理员权限（UAC）、修复 Junction 跨盘回收站计数并增加清晰的 HRESULT 中文诊断提示。

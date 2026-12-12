@@ -46,6 +46,7 @@ struct Opts {
     agent_home: bool,
     exclude_paths: Vec<String>,
     custom_model_dirs: Vec<String>,
+    custom_rules_path: Option<String>,
 }
 
 impl Default for Opts {
@@ -73,6 +74,7 @@ impl Default for Opts {
             agent_home: false,
             exclude_paths: Vec::new(),
             custom_model_dirs: Vec::new(),
+            custom_rules_path: None,
         }
     }
 }
@@ -112,7 +114,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             | "--only"
             | "--max-age"
             | "--exclude"
-            | "--model-dir" => {
+            | "--model-dir"
+            | "--custom-rules" => {
                 let v = args
                     .get(i + 1)
                     .ok_or_else(|| format!("{a} 需要一个值"))?
@@ -126,6 +129,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     "--only" => o.only.extend(v.split(',').map(str::to_string)),
                     "--exclude" => o.exclude_paths.push(v),
                     "--model-dir" => o.custom_model_dirs.push(v),
+                    "--custom-rules" => o.custom_rules_path = Some(v),
                     "--max-age" => {
                         o.max_age = v.parse().map_err(|_| format!("--max-age 要数字：{v}"))?
                     }
@@ -173,6 +177,7 @@ fn help_text() -> String {
        --all          一次开启除 agent-home 外的全部扫描维度\n\
        --exclude <路径>   加入排除目录白名单（可多次传入）\n\
        --model-dir <路径> 追加自定义本地模型目录（可多次传入）\n\
+       --custom-rules <文件> 指定自定义外部规则 rules.toml 路径\n\
        --agent-home   只扫 agent 与 AI IDE 数据目录\n\
      \n\
      输出：\n\
@@ -228,9 +233,11 @@ fn run(args: &[String]) -> Result<(), String> {
     cfg.agent_home = o.agent_home;
     cfg.exclude_paths = o.exclude_paths.clone();
     cfg.custom_model_dirs = o.custom_model_dirs.clone();
+    cfg.custom_rules_path = o.custom_rules_path.clone();
 
     let started = std::time::Instant::now();
     let report = scan(&cfg);
+    let diff = agentsweep_exec::history::record_and_diff(&report);
 
     if let Some(path) = &o.out {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -259,11 +266,11 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    print_report(&report, started.elapsed().as_secs_f64());
+    print_report(&report, &diff, started.elapsed().as_secs_f64());
     Ok(())
 }
 
-fn print_report(report: &Report, secs: f64) {
+fn print_report(report: &Report, diff: &agentsweep_exec::history::ScanDiff, secs: f64) {
     let totals = report.totals();
     println!();
     println!("  扫描根      {}", report.roots.join(", "));
@@ -282,6 +289,23 @@ fn print_report(report: &Report, secs: f64) {
         human(totals.reclaimable),
         human(totals.preselected)
     );
+    if diff.prev_ts.is_some() && diff.delta_reclaimable != 0 {
+        let sign = if diff.delta_reclaimable > 0 { "+" } else { "-" };
+        println!(
+            "  较上次变化  {}{}",
+            sign,
+            human(diff.delta_reclaimable.unsigned_abs())
+        );
+    }
+    if !diff.top_risers.is_empty() {
+        let summary: Vec<String> = diff
+            .top_risers
+            .iter()
+            .take(3)
+            .map(|r| format!("{} (+{})", r.title, human(r.delta_bytes.unsigned_abs())))
+            .collect();
+        println!("  近期增长    {}", summary.join(" · "));
+    }
 
     if !report.issues.is_empty() {
         println!();

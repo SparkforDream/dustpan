@@ -12,8 +12,10 @@ import {
   Layers,
   Sparkles,
   Trash2,
+  TrendingDown,
+  TrendingUp,
 } from "lucide-react";
-import type { NavSection, Report } from "../types";
+import type { NavSection, Report, ScanDiff } from "../types";
 import {
   collectCoveredIds,
   computeReportStats,
@@ -28,6 +30,7 @@ interface OverviewPageProps {
   selectedIds: Set<string>;
   lastScanMs: number | null;
   cumulativeFreedBytes: number;
+  scanDiff: ScanDiff | null;
   onNavigate: (sec: NavSection) => void;
   onStartPreview: () => void;
 }
@@ -111,6 +114,7 @@ export function OverviewPage({
   selectedIds,
   lastScanMs,
   cumulativeFreedBytes,
+  scanDiff,
   onNavigate,
   onStartPreview,
 }: OverviewPageProps) {
@@ -199,6 +203,25 @@ export function OverviewPage({
                   <Sparkles className="w-3.5 h-3.5" />
                   累计已安全释放 {formatBytes(cumulativeFreedBytes)}
                 </button>
+              )}
+              {scanDiff && scanDiff.prev_ts != null && scanDiff.delta_reclaimable !== 0 && (
+                <span
+                  className={`inline-flex items-center gap-1 ${
+                    scanDiff.delta_reclaimable > 0
+                      ? "text-[var(--accent-amber)]"
+                      : "text-[var(--accent-green)]"
+                  }`}
+                >
+                  {scanDiff.delta_reclaimable > 0 ? (
+                    <TrendingUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <TrendingDown className="w-3.5 h-3.5" />
+                  )}
+                  较上次{" "}
+                  {scanDiff.delta_reclaimable > 0
+                    ? `+${formatBytes(scanDiff.delta_reclaimable)}`
+                    : `-${formatBytes(Math.abs(scanDiff.delta_reclaimable))}`}
+                </span>
               )}
               {stats.sharedTrappedHintCount > 0 && (
                 <span className="inline-flex items-center gap-1 text-[var(--accent-amber)]">
@@ -289,6 +312,41 @@ export function OverviewPage({
           </div>
         </div>
       </section>
+
+      {/* 空间暴涨追踪（较上次扫描净增 >= 20 MB 的项） */}
+      {scanDiff && scanDiff.top_risers.length > 0 && (
+        <section className="glass-card rounded-2xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between px-1">
+            <span className="text-xs font-semibold text-[var(--accent-amber)] inline-flex items-center gap-1.5">
+              <TrendingUp className="w-3.5 h-3.5" />
+              <span>较上次扫描明显增长的大户</span>
+            </span>
+            <span className="text-[11px] text-[var(--text-muted)]">点击直达分类</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+            {scanDiff.top_risers.slice(0, 3).map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => onNavigate(sectionForKind(r.kind))}
+                className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] hover:border-[var(--accent-amber-border)] flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+                    {r.title}
+                  </div>
+                  <div className="text-[10.5px] text-[var(--text-muted)] num">
+                    当前 {formatBytes(r.curr_bytes)}
+                  </div>
+                </div>
+                <span className="text-xs font-semibold num text-[var(--accent-amber)] shrink-0">
+                  +{formatBytes(r.delta_bytes)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* 按实际体积降序排列的占用大头 */}
       <section className="space-y-3">

@@ -27,6 +27,7 @@ mod agenthome;
 mod browser;
 mod caches;
 mod combo;
+mod custom_rules;
 mod frames;
 mod models;
 mod tempdir;
@@ -39,6 +40,9 @@ pub use caches::{scan_global_caches, scan_global_caches_with_progress};
 pub use combo::{
     MIN_ORPHAN_VENV_BYTES, is_venv_dir, refine_shared_things, scan_orphan_venvs,
     venv_restore_hint,
+};
+pub use custom_rules::{
+    default_custom_rules_path, ensure_sample_rules_file, scan_custom_rules,
 };
 pub use frames::scan_frames;
 pub use models::scan_models;
@@ -117,6 +121,10 @@ pub struct ScanConfig {
     pub exclude_paths: Vec<String>,
     /// 用户在设置中追加的自定义本地模型目录。
     pub custom_model_dirs: Vec<String>,
+    /// 自定义外部规则文件路径（`None` 时读取默认 `%LOCALAPPDATA%\Dustpan\rules.toml`）。
+    pub custom_rules_path: Option<String>,
+    /// 外部自定义规则最小列出体积，测试可调小。
+    pub min_custom_rule_bytes: u64,
 }
 
 impl ScanConfig {
@@ -146,6 +154,8 @@ impl ScanConfig {
             agent_home: false,
             exclude_paths: Vec::new(),
             custom_model_dirs: Vec::new(),
+            custom_rules_path: None,
+            min_custom_rule_bytes: custom_rules::MIN_CUSTOM_RULE_BYTES,
         }
     }
 }
@@ -535,6 +545,7 @@ pub fn scan(cfg: &ScanConfig) -> Report {
         let w_h = cfg.include_worktrees.then(|| s.spawn(|| scan_worktrees(cfg)));
         let t_h = cfg.include_temp.then(|| s.spawn(|| scan_temp_dir(cfg)));
         let v_h = cfg.include_vhdx.then(|| s.spawn(|| scan_vhdx(cfg)));
+        let c_h = s.spawn(|| scan_custom_rules(cfg));
         let a_h = cfg.agent_home.then(|| s.spawn(|| scan_agent_home(cfg)));
 
         [
@@ -544,6 +555,7 @@ pub fn scan(cfg: &ScanConfig) -> Report {
             w_h.and_then(|h| h.join().ok()),
             t_h.and_then(|h| h.join().ok()),
             v_h.and_then(|h| h.join().ok()),
+            c_h.join().ok(),
             a_h.and_then(|h| h.join().ok()),
         ]
     });

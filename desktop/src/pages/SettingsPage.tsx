@@ -1,12 +1,15 @@
 import {
+  Bookmark,
   Box,
   CheckCircle2,
   ExternalLink,
   EyeOff,
+  FileCode2,
   FolderPlus,
   Loader2,
   Monitor,
   Moon,
+  Play,
   RefreshCw,
   ShieldAlert,
   Sun,
@@ -14,18 +17,29 @@ import {
   Trash2,
   UserCheck,
 } from "lucide-react";
-import { useState } from "react";
-import { checkLatestRelease, openExternalUrl, pickDirectory } from "../api/engine";
+import { useEffect, useState } from "react";
+import {
+  checkLatestRelease,
+  getCustomRulesPath,
+  openCustomRulesFile,
+  openExternalUrl,
+  pickDirectory,
+} from "../api/engine";
 import type {
   ColorSchemePref,
   ReleaseCheckResult,
   RuntimeInfo,
+  ScanPreset,
   ScanRequest,
 } from "../types";
 
 interface SettingsPageProps {
   scanReq: ScanRequest;
   onChangeScanReq: (next: ScanRequest) => void;
+  presets: ScanPreset[];
+  onSavePreset: (name: string) => void;
+  onDeletePreset: (id: string) => void;
+  onApplyPreset: (preset: ScanPreset, runImmediately: boolean) => void;
   theme: ColorSchemePref;
   onChangeTheme: (pref: ColorSchemePref) => void;
   runtimeInfo: RuntimeInfo | null;
@@ -34,6 +48,10 @@ interface SettingsPageProps {
 export function SettingsPage({
   scanReq,
   onChangeScanReq,
+  presets,
+  onSavePreset,
+  onDeletePreset,
+  onApplyPreset,
   theme,
   onChangeTheme,
   runtimeInfo,
@@ -41,9 +59,29 @@ export function SettingsPage({
   const [rootInput, setRootInput] = useState("");
   const [excludeInput, setExcludeInput] = useState("");
   const [modelDirInput, setModelDirInput] = useState("");
+  const [presetName, setPresetName] = useState("");
+  const [rulesPath, setRulesPath] = useState<string>("");
+  const [rulesFeedback, setRulesFeedback] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<ReleaseCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    getCustomRulesPath()
+      .then(setRulesPath)
+      .catch(() => {});
+  }, []);
+
+  const handleOpenRules = async () => {
+    setRulesFeedback(null);
+    try {
+      const p = await openCustomRulesFile();
+      setRulesPath(p);
+      setRulesFeedback("已打开外部规则模板，保存后重新扫描即可生效。");
+    } catch (e) {
+      setRulesFeedback(String(e));
+    }
+  };
 
   const addRoot = (raw: string) => {
     const clean = raw.trim();
@@ -109,7 +147,7 @@ export function SettingsPage({
     setCheckingUpdate(true);
     setUpdateError(null);
     try {
-      const current = runtimeInfo?.version ?? "0.3.0";
+      const current = runtimeInfo?.version ?? "0.4.0";
       const res = await checkLatestRelease(current);
       setUpdateResult(res);
     } catch (e) {
@@ -167,6 +205,93 @@ export function SettingsPage({
               <span>{label}</span>
             </button>
           ))}
+        </div>
+      </section>
+
+      {/* 扫描预设（一键切换多工作区与扫描组合） */}
+      <section className="glass-card rounded-2xl p-5 space-y-3">
+        <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+          <Bookmark className="w-4 h-4 text-[var(--accent-blue)]" />
+          <span>多工作区扫描预设</span>
+        </div>
+        <p className="text-xs text-[var(--text-muted)]">
+          将常用扫描目录与模块开关保存为预设方案，一键切换并立即开扫。
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {presets.map((p) => (
+            <div
+              key={p.id}
+              className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] flex items-center justify-between gap-2"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                  {p.name}
+                  {p.builtin && (
+                    <span className="ml-1.5 text-[10px] font-normal text-[var(--text-muted)]">
+                      内置
+                    </span>
+                  )}
+                </div>
+                <div className="text-[10.5px] mono text-[var(--text-muted)] truncate">
+                  {p.roots.length > 0 ? p.roots.join(" · ") : "使用当前项目根目录"}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onApplyPreset(p, false)}
+                  className="glass-pill px-2.5 py-1 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  应用
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onApplyPreset(p, true)}
+                  className="glass-pill px-2.5 py-1 rounded-lg text-[11px] font-medium text-[var(--accent-blue)] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Play className="w-2.5 h-2.5" />
+                  <span>开扫</span>
+                </button>
+                {!p.builtin && (
+                  <button
+                    type="button"
+                    onClick={() => onDeletePreset(p.id)}
+                    aria-label={`删除预设 ${p.name}`}
+                    className="text-[var(--text-muted)] hover:text-[var(--accent-rose)] p-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="flex items-center gap-2 max-w-xl pt-1">
+          <input
+            type="text"
+            value={presetName}
+            onChange={(e) => setPresetName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && presetName.trim()) {
+                onSavePreset(presetName.trim());
+                setPresetName("");
+              }
+            }}
+            placeholder="将当前目录与模块开关存为新预设，例如：周五常规大扫除"
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] flex-1 outline-none"
+          />
+          <button
+            type="button"
+            disabled={!presetName.trim()}
+            onClick={() => {
+              if (!presetName.trim()) return;
+              onSavePreset(presetName.trim());
+              setPresetName("");
+            }}
+            className="glass-pill px-3.5 py-2 rounded-xl text-xs font-medium text-[var(--accent-blue)] cursor-pointer disabled:opacity-45"
+          >
+            保存当前预设
+          </button>
         </div>
       </section>
 
@@ -377,6 +502,34 @@ export function SettingsPage({
         </div>
       </section>
 
+      {/* 声明式外部规则扩展 rules.toml */}
+      <section className="glass-card rounded-2xl p-5 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+            <FileCode2 className="w-4 h-4 text-[var(--accent-green)]" />
+            <span>声明式外部规则扩展（rules.toml）</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleOpenRules}
+            className="glass-pill px-3.5 py-1.5 rounded-full text-xs font-medium text-[var(--accent-blue)] cursor-pointer"
+          >
+            创建 / 编辑 rules.toml
+          </button>
+        </div>
+        <p className="text-xs text-[var(--text-muted)]">
+          无需重新编译，即可用 TOML 追加新 AI 工具或自定义缓存目录。所有外部规则强制默认不预选，系统目录、.git、User、sessions、credentials 与 Cookies 均会被安全护栏自动拦截。
+        </p>
+        {rulesPath && (
+          <div className="rounded-xl px-3.5 py-2 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] text-[11px] mono text-[var(--text-secondary)] break-all">
+            {rulesPath}
+          </div>
+        )}
+        {rulesFeedback && (
+          <div className="text-xs text-[var(--accent-green)]">{rulesFeedback}</div>
+        )}
+      </section>
+
       {/* 运行环境与版本更新检查 */}
       <section className="glass-card rounded-2xl p-5 space-y-3">
         <div className="flex items-center justify-between gap-3">
@@ -403,7 +556,7 @@ export function SettingsPage({
           <div className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] space-y-0.5">
             <div className="text-[11px] text-[var(--text-muted)]">当前版本与许可</div>
             <div className="mono text-[var(--text-primary)] font-medium">
-              Dustpan v{runtimeInfo?.version ?? "0.3.0"} ({runtimeInfo?.os_arch ?? "x86_64"}) · GNU AGPL-3.0
+              Dustpan v{runtimeInfo?.version ?? "0.4.0"} ({runtimeInfo?.os_arch ?? "x86_64"}) · GNU AGPL-3.0
             </div>
           </div>
           <div className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] space-y-0.5">

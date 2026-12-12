@@ -102,6 +102,57 @@ export interface ReleaseCheckResult {
   publishedAt?: string;
 }
 
+export interface RiserItem {
+  id: string;
+  title: string;
+  kind: ThingKind;
+  prev_bytes: number;
+  curr_bytes: number;
+  delta_bytes: number;
+}
+
+export interface ScanDiff {
+  prev_ts: number | null;
+  delta_reclaimable: number;
+  delta_guide: number;
+  top_risers: RiserItem[];
+}
+
+export interface VhdxCompactProbe {
+  path: string;
+  exists: boolean;
+  before_bytes: number;
+  has_optimize_vhd: boolean;
+  wsl_running: string[];
+  docker_running: boolean;
+  recommended_method: "optimize-vhd" | "diskpart" | string;
+}
+
+export interface VhdxCompactResult {
+  ok: boolean;
+  method: string;
+  before_bytes: number;
+  after_bytes: number;
+  freed_bytes: number;
+  message: string;
+  detail: string;
+}
+
+export interface ScanPreset {
+  id: string;
+  name: string;
+  builtin?: boolean;
+  roots: string[];
+  include_caches: boolean;
+  include_models: boolean;
+  include_frames: boolean;
+  include_browser: boolean;
+  include_worktrees: boolean;
+  include_temp: boolean;
+  include_vhdx: boolean;
+  include_agent_home: boolean;
+}
+
 export interface ScanProgress {
   stage: string;
   message: string;

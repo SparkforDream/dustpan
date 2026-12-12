@@ -58,12 +58,12 @@ Dustpan is built around four principles: **Read-Only First, Visible Evidence, Ti
 
 ## Download & Install
 
-Grab the latest release from **[GitHub Releases](https://github.com/SparkforDream/dustpan/releases/latest)** (Windows 10 / 11 x64; requires Microsoft Edge WebView2 Runtime, pre-installed on Windows 11):
+Grab the latest release from **[GitHub Releases](https://github.com/SparkforDream/dustpan/releases/latest)** (Windows 10 / 11 x64; requires Microsoft Edge WebView2 Runtime, pre-installed on Windows 11). A direct mirror for mainland China is also available via **[Lanzou Cloud](https://wwblz.lanzouu.com/b01i62h0hi)** (passcode: `11`):
 
 | Package | Best For | Notes |
 | --- | --- | --- |
-| **`Dustpan_0.3.0_x64-setup.exe`** | **One-Click Installer (Recommended)** | Per-user NSIS wizard (with embedded GNU AGPL-3.0 license), desktop & Start Menu shortcuts, and standard Windows uninstaller; app auto-requests UAC elevation on launch |
-| **`Dustpan_0.3.0_x64-portable.zip`** | **Portable Bundle** | Unzip and run; includes desktop `dustpan.exe` (auto-elevates via UAC) and CLI `agentsweep.exe` |
+| **`Dustpan_0.4.0_x64-setup.exe`** | **One-Click Installer (Recommended)** | Per-user NSIS wizard (with embedded GNU AGPL-3.0 license), desktop & Start Menu shortcuts, and standard Windows uninstaller; app auto-requests UAC elevation on launch |
+| **`Dustpan_0.4.0_x64-portable.zip`** | **Portable Bundle** | Unzip and run; includes desktop `dustpan.exe` (auto-elevates via UAC) and CLI `agentsweep.exe` |
 | **`SHA256SUMS.txt`** | **Verification** | SHA-256 checksums for all release artifacts |
 
 ---
@@ -198,6 +198,7 @@ cargo test --workspace --lib --bins --test scan_tests
 
 ## Releases
 
+- **[`v0.4.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.4.0)**: Added a guided lossless WSL2 / Docker `.vhdx` compaction wizard (detects running instances and selects Pro `Optimize-VHD` or Home `diskpart` read-only attach compaction without ever deleting `.vhdx` files); added local sanitized space-trend snapshots and delta spike tracking (last 30 scans, desktop & CLI); added declarative custom rules via `%LOCALAPPDATA%\Dustpan\rules.toml` (hard-blocking sensitive paths and never preselecting); added multi-workspace scan presets and expanded scanners (Playwright, Puppeteer, Poetry, Flutter Pub, Gradle Wrapper, Kiro IDE, and legacy JetBrains caches); added Scoop / Winget manifest templates, GitHub Issue templates, and `CONTRIBUTING.md`.
 - **[`v0.3.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.3.0)**: Added read-only WSL2 / Docker Desktop `.vhdx` virtual disk inspection with one-click compaction commands; expanded global dev caches to Conda/Mamba `pkgs`, Gradle, Maven, and Go Module Cache plus user-defined custom model directories; added AppData cache cleanup for Cursor / VS Code / Windsurf / Trae (strictly isolating settings & chats); added sorting, batch selection, inline locate/ignore controls, scan duration badge, and cumulative freed-space tracking.
 - **[`v0.2.0`](https://github.com/SparkforDream/dustpan/releases/tag/v0.2.0)**: Rebuilt the core scanning engine with zero-extra-syscall NTFS metadata reads, multi-threaded parallel traversal, and in-memory PATH resolution (15x–23x faster dev-cache scans); added directory exclude whitelist, AI/dev environment variable discovery, instant post-cleanup UI updates, one-click Recycle Bin & sanitized diagnostics, lightweight update checker, and embedded GNU AGPL-3.0 in the NSIS installer.
 - **[`v0.1.1`](https://github.com/SparkforDream/dustpan/releases/tag/v0.1.1)**: Replaced PowerShell deletion with native in-process Windows COM `IFileOperation` batch recycling, added automatic UAC elevation on desktop launch, fixed Windows local code page error decoding and Junction target-volume Recycle Bin counting, and added clear HRESULT diagnostics.

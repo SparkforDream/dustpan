@@ -20,9 +20,11 @@
 //! 部分清理比不清理更糟——共享字节没释放，却已经删掉了一批可再生数据。
 
 pub mod erase;
+pub mod history;
 pub mod journal;
 pub mod safety;
 pub mod shell;
+pub mod vhdx_compact;
 
 use serde::{Deserialize, Serialize};
 

@@ -1,0 +1,28 @@
+name: Bug 报告 / Bug Report
+description: 反馈扫描异常、路径漏检、清理报错或界面问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！建议直接打开 Dustpan「清理记录」页点击「复制脱敏诊断」粘贴到下方，系统已自动抹除你的用户名与个人路径。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简述你遇到的异常表现，以及预期应该发生什么
+      placeholder: 例如：扫描某个目录时报错 / 某缓存清理后未释放空间
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断摘要（来自 Dustpan 日志页）
+      description: 点击 Dustpan「清理记录 → 复制脱敏诊断」直接粘贴
+      render: markdown
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤（可选）
+      placeholder: "1. 打开 Dustpan\n2. 选择扫描目录 ...\n3. 点击 ..."

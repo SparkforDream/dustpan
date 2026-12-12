@@ -253,6 +253,12 @@ const IDE_APPS: &[IdeAppSpec] = &[
         roaming_dir: "Trae CN",
         local_updater_rel: None,
     },
+    IdeAppSpec {
+        id: "kiro-ide",
+        name: "Kiro IDE",
+        roaming_dir: "Kiro",
+        local_updater_rel: None,
+    },
 ];
 
 /// agent 数据里低于这个体积不值得列。
@@ -395,11 +401,165 @@ pub fn scan_agent_home(cfg: &ScanConfig) -> (Vec<Thing>, Vec<Issue>) {
         });
     }
 
-    // 扫描 Cursor / VS Code / Windsurf / Trae 在 AppData 下的纯缓存与更新残留
+    // 扫描 Cursor / VS Code / Windsurf / Trae / Kiro 在 AppData 下的纯缓存与更新残留
     scan_ide_appdata(cfg, &exclude_keys, &mut things);
+
+    // 扫描 JetBrains IDE 旧版 LocalAppData 缓存与日志（绝不触碰 Roaming 配置目录）
+    scan_jetbrains_caches(cfg, &exclude_keys, &mut things);
 
     things.sort_by_key(|x| std::cmp::Reverse(x.reclaimable()));
     (things, issues)
+}
+
+/// 解析 JetBrains 目录名（如 `PyCharm2024.3` -> `("PyCharm", [2024, 3])`）。
+#[must_use]
+pub fn parse_jetbrains_version(name: &str) -> Option<(String, Vec<u32>)> {
+    let idx = name.find(|c: char| c.is_ascii_digit())?;
+    if idx == 0 {
+        return None;
+    }
+    let product = &name[..idx];
+    let ver_str = &name[idx..];
+    let parts: Option<Vec<u32>> = ver_str
+        .split('.')
+        .map(|s| s.parse::<u32>().ok())
+        .collect();
+    let ver = parts?;
+    if ver.is_empty() || ver[0] < 2015 || ver[0] > 2100 {
+        return None;
+    }
+    Some((product.to_string(), ver))
+}
+
+fn scan_jetbrains_caches(cfg: &ScanConfig, exclude_keys: &[String], things: &mut Vec<Thing>) {
+    let Ok(local_app) = std::env::var("LOCALAPPDATA") else {
+        return;
+    };
+    let jb_root = format!("{}\\JetBrains", local_app.trim_end_matches(['\\', '/']));
+    if !wfs::is_dir(&jb_root) || wfs::is_excluded(&jb_root, exclude_keys) {
+        return;
+    }
+
+    let mut by_product: std::collections::HashMap<String, Vec<(Vec<u32>, String)>> =
+        std::collections::HashMap::new();
+    for child in wfs::dir_children(&jb_root) {
+        if let Some((prod, ver)) = parse_jetbrains_version(&child) {
+            by_product.entry(prod).or_default().push((ver, child));
+        }
+    }
+
+    let opts = wfs::WalkOptions {
+        budget: cfg.budget,
+        ..Default::default()
+    };
+
+    for (prod, mut entries) in by_product {
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut items = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut newest: Option<f64> = None;
+
+        // 1. 已被新版本取代的旧版 LocalAppData 缓存目录
+        for (_ver, old_dir) in entries.iter().skip(1) {
+            let full = format!("{jb_root}\\{old_dir}");
+            if !wfs::is_dir(&full) || wfs::is_excluded(&full, exclude_keys) {
+                continue;
+            }
+            let (res, _) = wfs::walk_tree(&full, &opts);
+            if res.bytes < MIN_AGENT_BYTES {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(res.bytes);
+            if let Some(t) = res.newest {
+                newest = Some(newest.map_or(t, |cur| cur.max(t)));
+            }
+            let age_days = res.newest.map(|t| ((cfg.now - t) / 86400.0).max(0.0));
+            let sleeping = age_days.is_some_and(|d| d >= SLEEP_DAYS);
+            let recent = res.newest.is_some_and(|t| cfg.now - t < RECENT_SECONDS);
+            let mut item = ReclaimItem {
+                id: format!("ide:jetbrains:{}:old:{old_dir}", prod.to_lowercase()),
+                label: format!("旧版本地缓存目录（{old_dir}）"),
+                tier: Tier::Regenerable,
+                bytes: res.bytes,
+                estimate: res.bytes,
+                estimate_is_lower_bound: false,
+                path: Some(full.clone()),
+                action: Action::Delete { paths: vec![full] },
+                restore: Some("若仍需启动旧版 IDE，下次启动会自动重建索引与缓存".to_string()),
+                reason: format!(
+                    "已检测到更新版本 {}，该目录为旧版 LocalAppData 索引与缓存残留（不含 Roaming 配置）",
+                    entries[0].1
+                ),
+                preselected: !recent && sleeping,
+                confidence: Confidence::High,
+                rule_id: "ide-jetbrains-old-cache".to_string(),
+                warnings: Vec::new(),
+                covers: Vec::new(),
+            };
+            if recent {
+                item.warnings
+                    .push("7 天内有写入，你可能仍在并行使用该旧版本".to_string());
+            }
+            items.push(item);
+        }
+
+        // 2. 当前最新版本的纯日志目录（安全无副作用，不触发重新索引）
+        if let Some((_, latest_dir)) = entries.first() {
+            let log_path = format!("{jb_root}\\{latest_dir}\\log");
+            if wfs::is_dir(&log_path) && !wfs::is_excluded(&log_path, exclude_keys) {
+                let (res, _) = wfs::walk_tree(&log_path, &opts);
+                if res.bytes >= MIN_AGENT_BYTES {
+                    total_bytes = total_bytes.saturating_add(res.bytes);
+                    if let Some(t) = res.newest {
+                        newest = Some(newest.map_or(t, |cur| cur.max(t)));
+                    }
+                    let recent = res.newest.is_some_and(|t| cfg.now - t < RECENT_SECONDS);
+                    let mut item = ReclaimItem {
+                        id: format!("ide:jetbrains:{}:log", prod.to_lowercase()),
+                        label: format!("当前版运行日志（{latest_dir}\\log）"),
+                        tier: Tier::Regenerable,
+                        bytes: res.bytes,
+                        estimate: res.bytes,
+                        estimate_is_lower_bound: false,
+                        path: Some(log_path.clone()),
+                        action: Action::Delete {
+                            paths: vec![log_path],
+                        },
+                        restore: Some("IDE 下次启动自动创建新日志".to_string()),
+                        reason: "JetBrains IDE 历史运行与线程转储日志，不影响索引和配置".to_string(),
+                        preselected: !recent,
+                        confidence: Confidence::High,
+                        rule_id: "ide-jetbrains-log".to_string(),
+                        warnings: Vec::new(),
+                        covers: Vec::new(),
+                    };
+                    if recent {
+                        item.warnings
+                            .push("7 天内有写入，建议先关闭 IDE 再清理".to_string());
+                    }
+                    items.push(item);
+                }
+            }
+        }
+
+        if items.is_empty() {
+            continue;
+        }
+        items.sort_by_key(|i| std::cmp::Reverse(i.estimate));
+        things.push(Thing {
+            id: format!("ide:jetbrains:{}", prod.to_lowercase()),
+            kind: ThingKind::AgentData,
+            title: format!("JetBrains {prod}（本地缓存）"),
+            path: jb_root.clone(),
+            bytes: total_bytes,
+            last_active: None,
+            activity_source: "LocalAppData 缓存".to_string(),
+            age_days: newest.map(|t| ((cfg.now - t) / 86400.0).max(0.0)),
+            detail: Some(format!("{} 项可清缓存 · Roaming 配置已隔离", items.len())),
+            markers: vec!["JetBrains IDE".to_string()],
+            items,
+        });
+    }
 }
 
 fn scan_ide_appdata(cfg: &ScanConfig, exclude_keys: &[String], things: &mut Vec<Thing>) {
@@ -653,5 +813,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_jetbrains_product_versions() {
+        assert_eq!(
+            parse_jetbrains_version("PyCharm2024.3"),
+            Some(("PyCharm".to_string(), vec![2024, 3]))
+        );
+        assert_eq!(
+            parse_jetbrains_version("IntelliJIdea2025.1"),
+            Some(("IntelliJIdea".to_string(), vec![2025, 1]))
+        );
+        assert_eq!(parse_jetbrains_version("Toolbox"), None);
+        assert_eq!(parse_jetbrains_version("consentOptions"), None);
     }
 }

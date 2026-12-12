@@ -9,8 +9,11 @@ import type {
   ReleaseCheckResult,
   Report,
   RuntimeInfo,
+  ScanDiff,
   ScanProgress,
   ScanRequest,
+  VhdxCompactProbe,
+  VhdxCompactResult,
 } from "../types";
 import { collectCoveredIds } from "../utils/format";
 
@@ -230,7 +233,7 @@ export async function getRuntimeInfo(): Promise<RuntimeInfo> {
     return invoke<RuntimeInfo>("get_runtime_info");
   }
   return {
-    version: "0.3.0",
+    version: "0.4.0",
     user_profile: "C:\\Users\\Developer",
     os_arch: "x86_64",
     last_scan_ms: null,
@@ -249,6 +252,72 @@ export async function openExternalUrl(url: string): Promise<void> {
   } else {
     window.open(url, "_blank", "noopener,noreferrer");
   }
+}
+
+export async function getLastScanDiff(): Promise<ScanDiff | null> {
+  if (isTauriRuntime()) {
+    return invoke<ScanDiff | null>("get_last_scan_diff");
+  }
+  return {
+    prev_ts: Math.floor(Date.now() / 1000) - 86400 * 3,
+    delta_reclaimable: 1_850_000_000,
+    delta_guide: 4_200_000_000,
+    top_risers: [
+      {
+        id: "vhdx:ubuntu-24-04",
+        title: "WSL2 虚拟磁盘 · Ubuntu-24.04",
+        kind: "virtual-disk",
+        prev_bytes: 34_200_000_000,
+        curr_bytes: 38_400_000_000,
+        delta_bytes: 4_200_000_000,
+      },
+    ],
+  };
+}
+
+export async function probeVhdxCompact(path: string): Promise<VhdxCompactProbe> {
+  if (isTauriRuntime()) {
+    return invoke<VhdxCompactProbe>("probe_vhdx_compact_cmd", { path });
+  }
+  return {
+    path,
+    exists: true,
+    before_bytes: 38_400_000_000,
+    has_optimize_vhd: false,
+    wsl_running: ["Ubuntu-24.04"],
+    docker_running: false,
+    recommended_method: "diskpart",
+  };
+}
+
+export async function runVhdxCompact(path: string): Promise<VhdxCompactResult> {
+  if (isTauriRuntime()) {
+    return invoke<VhdxCompactResult>("run_vhdx_compact_cmd", { path });
+  }
+  await new Promise((r) => setTimeout(r, 900));
+  return {
+    ok: true,
+    method: "diskpart",
+    before_bytes: 38_400_000_000,
+    after_bytes: 29_100_000_000,
+    freed_bytes: 9_300_000_000,
+    message: "虚拟磁盘压缩完成（浏览器预览模拟），实际回收 8.7 GB",
+    detail: "preview mock compact ok",
+  };
+}
+
+export async function getCustomRulesPath(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("get_custom_rules_path");
+  }
+  return "C:\\Users\\dev\\AppData\\Local\\Dustpan\\rules.toml";
+}
+
+export async function openCustomRulesFile(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("open_custom_rules_file");
+  }
+  return "C:\\Users\\dev\\AppData\\Local\\Dustpan\\rules.toml";
 }
 
 function compareSemver(a: string, b: string): number {

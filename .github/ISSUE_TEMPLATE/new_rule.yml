@@ -1,0 +1,38 @@
+name: 新规则许愿 / New Rule Request
+description: 提议新增 AI Agent、AI IDE、本地模型仓或包管理器清理规则
+title: "[Rule]: "
+labels: ["enhancement", "rule-request"]
+body:
+  - type: input
+    id: tool_name
+    attributes:
+      label: 工具 / 框架 / Agent 名称
+      placeholder: 例如：ComfyUI / Roo Code / Cline / JetBrains / Flutter
+    validations:
+      required: true
+  - type: textarea
+    id: paths
+    attributes:
+      label: Windows 默认路径与环境变量
+      description: 列出该工具在 Windows 下的缓存/临时目录路径（可含 %LOCALAPPDATA%、%APPDATA%、环境变量）
+      placeholder: |
+        默认路径：%LOCALAPPDATA%\xxx\cache
+        环境变量（如有）：XXX_CACHE_DIR
+    validations:
+      required: true
+  - type: dropdown
+    id: safety_tier
+    attributes:
+      label: 删后是否可自动重建？
+      options:
+        - 可重建缓存（工具下次运行自动重新下载/编译）
+        - 个人文件/模型权重（删了需重新下载，必须人工决定，不可预选）
+        - 仅只读体检指引（不可直接删除，需专用瘦身命令）
+    validations:
+      required: true
+  - type: textarea
+    id: protected_dirs
+    attributes:
+      label: 必须严格保护的子目录（防误删）
+      description: 哪些目录存着用户配置、登录态、历史对话或代码，绝对不能触碰？
+      placeholder: 例如：User/、sessions/、credentials.json

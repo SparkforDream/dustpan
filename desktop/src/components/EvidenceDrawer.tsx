@@ -4,6 +4,7 @@ import {
   Copy,
   EyeOff,
   FolderOpen,
+  HardDrive,
   Layers,
   ShieldCheck,
   Terminal,
@@ -19,6 +20,7 @@ interface EvidenceDrawerProps {
   item: ReclaimItem | null;
   onClose: () => void;
   onExcludePath?: (path: string) => void;
+  onCompactVhdx?: (path: string, title: string) => void;
 }
 
 export function EvidenceDrawer({
@@ -26,6 +28,7 @@ export function EvidenceDrawer({
   item,
   onClose,
   onExcludePath,
+  onCompactVhdx,
 }: EvidenceDrawerProps) {
   const [copied, setCopied] = useState(false);
 
@@ -137,19 +140,34 @@ export function EvidenceDrawer({
         {/* 恢复命令 */}
         {item.restore && (
           <div>
-            <div className="flex items-center justify-between mb-1.5">
+            <div className="flex items-center justify-between mb-1.5 gap-2">
               <span className="text-xs font-medium text-[var(--text-secondary)] flex items-center gap-1.5">
                 <Terminal className="w-3.5 h-3.5 text-[var(--accent-blue)]" />
                 <span>{item.tier === "guide" ? "推荐处理命令（仅指引）" : "删后如何恢复"}</span>
               </span>
-              <button
-                type="button"
-                onClick={() => handleCopy(item.restore!)}
-                className="glass-pill px-2.5 py-1 rounded-full text-[11px] flex items-center gap-1 text-[var(--text-secondary)] cursor-pointer"
-              >
-                {copied ? <Check className="w-3 h-3 text-[var(--accent-green)]" /> : <Copy className="w-3 h-3" />}
-                <span>{copied ? "已复制" : "复制"}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                {item.tier === "guide" &&
+                  (item.rule_id === "vhdx-wsl2" || item.rule_id === "vhdx-docker") &&
+                  item.path &&
+                  onCompactVhdx && (
+                    <button
+                      type="button"
+                      onClick={() => onCompactVhdx(item.path!, thing.title)}
+                      className="glass-pill px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1 text-[var(--accent-violet)] cursor-pointer"
+                    >
+                      <HardDrive className="w-3 h-3" />
+                      <span>引导压缩</span>
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => handleCopy(item.restore!)}
+                  className="glass-pill px-2.5 py-1 rounded-full text-[11px] flex items-center gap-1 text-[var(--text-secondary)] cursor-pointer"
+                >
+                  {copied ? <Check className="w-3 h-3 text-[var(--accent-green)]" /> : <Copy className="w-3 h-3" />}
+                  <span>{copied ? "已复制" : "复制"}</span>
+                </button>
+              </div>
             </div>
             <pre className="mono text-xs p-3 rounded-xl bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] whitespace-pre-wrap break-all text-[var(--text-primary)]">
               {item.restore}

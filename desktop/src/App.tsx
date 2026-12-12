@@ -27,6 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getDefaultRoots,
+  getLastScanDiff,
   getRuntimeInfo,
   isTauriRuntime,
   loadJournal,
@@ -37,6 +38,7 @@ import {
 import { EvidenceDrawer } from "./components/EvidenceDrawer";
 import { PlanExecuteModal } from "./components/PlanExecuteModal";
 import { ScanLaunchView } from "./components/ScanLaunchView";
+import { VhdxCompactModal } from "./components/VhdxCompactModal";
 import { APP_NAME, PROTECTED_GUARDRAILS } from "./config/brand";
 import { PREVIEW_REPORT } from "./data/demoReport";
 import { useSmoothProgress } from "./hooks/useSmoothProgress";
@@ -53,6 +55,8 @@ import type {
   ReclaimItem,
   Report,
   RuntimeInfo,
+  ScanDiff,
+  ScanPreset,
   ScanProgress,
   ScanRequest,
   Thing,
@@ -125,6 +129,64 @@ const NAV_CATEGORIES: Array<Exclude<NavSection, "overview" | "journal" | "settin
 
 const EXCLUDE_STORAGE_KEY = "dustpan-exclude-paths";
 const CUSTOM_MODELS_STORAGE_KEY = "dustpan-custom-model-dirs";
+const PRESETS_STORAGE_KEY = "dustpan-scan-presets";
+
+const BUILTIN_PRESETS: ScanPreset[] = [
+  {
+    id: "builtin-agent",
+    name: "AI Agent 专项体检",
+    builtin: true,
+    roots: [],
+    include_caches: true,
+    include_models: true,
+    include_frames: false,
+    include_browser: false,
+    include_worktrees: true,
+    include_temp: false,
+    include_vhdx: true,
+    include_agent_home: true,
+  },
+  {
+    id: "builtin-full",
+    name: "全域开发大扫除",
+    builtin: true,
+    roots: [],
+    include_caches: true,
+    include_models: true,
+    include_frames: true,
+    include_browser: true,
+    include_worktrees: true,
+    include_temp: true,
+    include_vhdx: true,
+    include_agent_home: true,
+  },
+  {
+    id: "builtin-vhdx-models",
+    name: "仅查虚拟盘与模型仓",
+    builtin: true,
+    roots: [],
+    include_caches: false,
+    include_models: true,
+    include_frames: false,
+    include_browser: false,
+    include_worktrees: false,
+    include_temp: false,
+    include_vhdx: true,
+    include_agent_home: false,
+  },
+];
+
+function loadSavedPresets(): ScanPreset[] {
+  try {
+    const raw = localStorage.getItem(PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed;
+  } catch {
+    /* ignore */
+  }
+  return [];
+}
 
 function loadSavedStringList(key: string): string[] {
   try {
@@ -256,6 +318,12 @@ export default function App() {
   }));
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
   const [lastScanMs, setLastScanMs] = useState<number | null>(null);
+  const [scanDiff, setScanDiff] = useState<ScanDiff | null>(null);
+  const [customPresets, setCustomPresets] = useState<ScanPreset[]>(loadSavedPresets);
+  const [vhdxCompactTarget, setVhdxCompactTarget] = useState<{
+    path: string;
+    title: string;
+  } | null>(null);
   const [report, setReport] = useState<Report | null>(() =>
     nativeMode ? null : PREVIEW_REPORT
   );
@@ -495,6 +563,9 @@ export default function App() {
             if (info.last_scan_ms != null) setLastScanMs(info.last_scan_ms);
           })
           .catch(() => {});
+        getLastScanDiff()
+          .then(setScanDiff)
+          .catch(() => {});
       } catch (e) {
         setScanError(String(e));
       } finally {
@@ -570,6 +641,75 @@ export default function App() {
         .filter((e) => e.status === "done")
         .reduce((sum, e) => sum + (Number.isFinite(e.freed) ? e.freed : 0), 0),
     [journal]
+  );
+
+  const allPresets = useMemo(
+    () => [...BUILTIN_PRESETS, ...customPresets],
+    [customPresets]
+  );
+
+  const handleSavePreset = useCallback(
+    (name: string) => {
+      const nextPreset: ScanPreset = {
+        id: `custom-${Date.now()}`,
+        name,
+        roots: [...scanReq.roots],
+        include_caches: scanReq.include_caches,
+        include_models: scanReq.include_models,
+        include_frames: scanReq.include_frames,
+        include_browser: scanReq.include_browser,
+        include_worktrees: scanReq.include_worktrees,
+        include_temp: scanReq.include_temp,
+        include_vhdx: scanReq.include_vhdx,
+        include_agent_home: scanReq.include_agent_home,
+      };
+      setCustomPresets((prev) => {
+        const next = [...prev, nextPreset];
+        try {
+          localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          /* ignore */
+        }
+        return next;
+      });
+    },
+    [scanReq]
+  );
+
+  const handleDeletePreset = useCallback((id: string) => {
+    setCustomPresets((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      try {
+        localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  }, []);
+
+  const handleApplyPreset = useCallback(
+    (preset: ScanPreset, runImmediately: boolean) => {
+      const nextReq: ScanRequest = {
+        ...scanReq,
+        roots: preset.roots.length > 0 ? [...preset.roots] : scanReq.roots,
+        include_caches: preset.include_caches,
+        include_models: preset.include_models,
+        include_frames: preset.include_frames,
+        include_browser: preset.include_browser,
+        include_worktrees: preset.include_worktrees,
+        include_temp: preset.include_temp,
+        include_vhdx: preset.include_vhdx,
+        include_agent_home: preset.include_agent_home,
+      };
+      handleChangeScanReq(nextReq);
+      if (runImmediately) {
+        setSection("overview");
+        setInspected(null);
+        void triggerScan(nextReq);
+      }
+    },
+    [scanReq, handleChangeScanReq, triggerScan]
   );
 
   const handleBatchSelect = useCallback((ids: string[], select: boolean) => {
@@ -976,6 +1116,7 @@ export default function App() {
                   selectedIds={selectedIds}
                   lastScanMs={lastScanMs ?? runtimeInfo?.last_scan_ms ?? null}
                   cumulativeFreedBytes={cumulativeFreedBytes}
+                  scanDiff={scanDiff}
                   onNavigate={(s) => {
                     setSection(s);
                     setInspected(null);
@@ -1016,6 +1157,10 @@ export default function App() {
                 <SettingsPage
                   scanReq={scanReq}
                   onChangeScanReq={handleChangeScanReq}
+                  presets={allPresets}
+                  onSavePreset={handleSavePreset}
+                  onDeletePreset={handleDeletePreset}
+                  onApplyPreset={handleApplyPreset}
                   theme={theme}
                   onChangeTheme={handleThemeChange}
                   runtimeInfo={runtimeInfo}
@@ -1090,6 +1235,7 @@ export default function App() {
                 item={inspected.item}
                 onClose={() => setInspected(null)}
                 onExcludePath={handleExcludePath}
+                onCompactVhdx={(path, title) => setVhdxCompactTarget({ path, title })}
               />
             </div>
           )}
@@ -1108,6 +1254,19 @@ export default function App() {
           refreshJournal();
         }}
       />
+
+      {/* WSL2 / Docker 虚拟磁盘无损压缩向导 */}
+      {vhdxCompactTarget && (
+        <VhdxCompactModal
+          path={vhdxCompactTarget.path}
+          title={vhdxCompactTarget.title}
+          onClose={() => setVhdxCompactTarget(null)}
+          onCompleted={() => {
+            refreshJournal();
+            void triggerScan(scanReq);
+          }}
+        />
+      )}
     </div>
   );
 }
