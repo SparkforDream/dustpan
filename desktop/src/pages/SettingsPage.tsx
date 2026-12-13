@@ -2,6 +2,7 @@ import {
   Bookmark,
   Box,
   CheckCircle2,
+  Download,
   ExternalLink,
   EyeOff,
   FileCode2,
@@ -15,10 +16,12 @@ import {
   Sun,
   Terminal,
   Trash2,
+  Upload,
   UserCheck,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  auditCustomRules,
   checkLatestRelease,
   getCustomRulesPath,
   openCustomRulesFile,
@@ -27,6 +30,8 @@ import {
 } from "../api/engine";
 import type {
   ColorSchemePref,
+  CustomRuleAudit,
+  ExportedConfig,
   ReleaseCheckResult,
   RuntimeInfo,
   ScanPreset,
@@ -43,6 +48,8 @@ interface SettingsPageProps {
   theme: ColorSchemePref;
   onChangeTheme: (pref: ColorSchemePref) => void;
   runtimeInfo: RuntimeInfo | null;
+  onExportConfig: () => void;
+  onImportConfig: (cfg: ExportedConfig) => { presetsAdded: number };
 }
 
 export function SettingsPage({
@@ -55,6 +62,8 @@ export function SettingsPage({
   theme,
   onChangeTheme,
   runtimeInfo,
+  onExportConfig,
+  onImportConfig,
 }: SettingsPageProps) {
   const [rootInput, setRootInput] = useState("");
   const [excludeInput, setExcludeInput] = useState("");
@@ -62,14 +71,180 @@ export function SettingsPage({
   const [presetName, setPresetName] = useState("");
   const [rulesPath, setRulesPath] = useState<string>("");
   const [rulesFeedback, setRulesFeedback] = useState<string | null>(null);
+  const [ruleAudits, setRuleAudits] = useState<CustomRuleAudit[]>([]);
+  const [auditingRules, setAuditingRules] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<ReleaseCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [configFeedback, setConfigFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
+
+  const handleExportClick = () => {
+    try {
+      onExportConfig();
+      setConfigFeedback({
+        ok: true,
+        text: "已导出本地配置 JSON，可直接用于换机或重装恢复。",
+      });
+    } catch (e) {
+      setConfigFeedback({ ok: false, text: `导出失败：${String(e)}` });
+    }
+  };
+
+  const handleImportFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      const parsed = JSON.parse(raw) as Partial<ExportedConfig>;
+      if (
+        !parsed ||
+        parsed.schema !== "dustpan-config/v1" ||
+        !parsed.scan_req ||
+        typeof parsed.scan_req !== "object"
+      ) {
+        setConfigFeedback({
+          ok: false,
+          text: "配置格式无效：需要 schema 为 dustpan-config/v1 的 JSON 文件。",
+        });
+        return;
+      }
+      const validTheme: ColorSchemePref =
+        parsed.theme === "light" ||
+        parsed.theme === "dark" ||
+        parsed.theme === "system"
+          ? parsed.theme
+          : theme;
+      const sr = parsed.scan_req;
+      const toStrList = (val: unknown): string[] =>
+        Array.isArray(val)
+          ? Array.from(
+              new Set(
+                val
+                  .filter((x): x is string => typeof x === "string")
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              )
+            )
+          : [];
+      const sanitizedReq: ScanRequest = {
+        roots: toStrList(sr.roots).length > 0 ? toStrList(sr.roots) : scanReq.roots,
+        exclude_paths: toStrList(sr.exclude_paths),
+        custom_model_dirs: toStrList(sr.custom_model_dirs),
+        include_caches:
+          typeof sr.include_caches === "boolean"
+            ? sr.include_caches
+            : scanReq.include_caches,
+        include_models:
+          typeof sr.include_models === "boolean"
+            ? sr.include_models
+            : scanReq.include_models,
+        include_frames:
+          typeof sr.include_frames === "boolean"
+            ? sr.include_frames
+            : scanReq.include_frames,
+        include_browser:
+          typeof sr.include_browser === "boolean"
+            ? sr.include_browser
+            : scanReq.include_browser,
+        include_worktrees:
+          typeof sr.include_worktrees === "boolean"
+            ? sr.include_worktrees
+            : scanReq.include_worktrees,
+        include_temp:
+          typeof sr.include_temp === "boolean"
+            ? sr.include_temp
+            : scanReq.include_temp,
+        include_vhdx:
+          typeof sr.include_vhdx === "boolean"
+            ? sr.include_vhdx
+            : scanReq.include_vhdx,
+        include_agent_home:
+          typeof sr.include_agent_home === "boolean"
+            ? sr.include_agent_home
+            : scanReq.include_agent_home,
+        combo_min_gain:
+          typeof sr.combo_min_gain === "number" &&
+          Number.isFinite(sr.combo_min_gain) &&
+          sr.combo_min_gain >= 0
+            ? sr.combo_min_gain
+            : scanReq.combo_min_gain,
+      };
+      const rawPresets = Array.isArray(parsed.custom_presets)
+        ? parsed.custom_presets
+        : [];
+      const sanitizedPresets: ScanPreset[] = rawPresets
+        .filter(
+          (p): p is ScanPreset =>
+            Boolean(p) &&
+            typeof p === "object" &&
+            typeof p.name === "string" &&
+            p.name.trim().length > 0
+        )
+        .map((p, idx) => ({
+          id:
+            typeof p.id === "string" && p.id.startsWith("custom-")
+              ? p.id
+              : `custom-import-${Date.now()}-${idx}`,
+          name: p.name.trim(),
+          roots: toStrList(p.roots),
+          include_caches: Boolean(p.include_caches),
+          include_models: Boolean(p.include_models),
+          include_frames: Boolean(p.include_frames),
+          include_browser: Boolean(p.include_browser),
+          include_worktrees: Boolean(p.include_worktrees),
+          include_temp: Boolean(p.include_temp),
+          include_vhdx: Boolean(p.include_vhdx),
+          include_agent_home: Boolean(p.include_agent_home),
+        }));
+      const { presetsAdded } = onImportConfig({
+        schema: "dustpan-config/v1",
+        exported_at:
+          typeof parsed.exported_at === "string"
+            ? parsed.exported_at
+            : new Date().toISOString(),
+        theme: validTheme,
+        scan_req: sanitizedReq,
+        custom_presets: sanitizedPresets,
+      });
+      setConfigFeedback({
+        ok: true,
+        text:
+          presetsAdded > 0
+            ? `已导入配置，生效扫描设置并新增 ${presetsAdded} 个自定义预设。`
+            : "已导入配置，扫描设置与主题已同步生效。",
+      });
+    } catch (err) {
+      setConfigFeedback({
+        ok: false,
+        text: `解析 JSON 失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  };
+
+  const refreshRuleAudits = async () => {
+    setAuditingRules(true);
+    try {
+      const list = await auditCustomRules();
+      setRuleAudits(list);
+    } catch {
+      /* ignore */
+    } finally {
+      setAuditingRules(false);
+    }
+  };
 
   useEffect(() => {
     getCustomRulesPath()
       .then(setRulesPath)
       .catch(() => {});
+    void refreshRuleAudits();
   }, []);
 
   const handleOpenRules = async () => {
@@ -147,7 +322,7 @@ export function SettingsPage({
     setCheckingUpdate(true);
     setUpdateError(null);
     try {
-      const current = runtimeInfo?.version ?? "0.4.0";
+      const current = runtimeInfo?.version ?? "0.5.0";
       const res = await checkLatestRelease(current);
       setUpdateResult(res);
     } catch (e) {
@@ -509,13 +684,24 @@ export function SettingsPage({
             <FileCode2 className="w-4 h-4 text-[var(--accent-green)]" />
             <span>声明式外部规则扩展（rules.toml）</span>
           </div>
-          <button
-            type="button"
-            onClick={handleOpenRules}
-            className="glass-pill px-3.5 py-1.5 rounded-full text-xs font-medium text-[var(--accent-blue)] cursor-pointer"
-          >
-            创建 / 编辑 rules.toml
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={auditingRules}
+              onClick={refreshRuleAudits}
+              className="glass-pill px-3 py-1.5 rounded-full text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${auditingRules ? "animate-spin" : ""}`} />
+              <span>校验规则</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenRules}
+              className="glass-pill px-3.5 py-1.5 rounded-full text-xs font-medium text-[var(--accent-blue)] cursor-pointer"
+            >
+              创建 / 编辑 rules.toml
+            </button>
+          </div>
         </div>
         <p className="text-xs text-[var(--text-muted)]">
           无需重新编译，即可用 TOML 追加新 AI 工具或自定义缓存目录。所有外部规则强制默认不预选，系统目录、.git、User、sessions、credentials 与 Cookies 均会被安全护栏自动拦截。
@@ -523,6 +709,40 @@ export function SettingsPage({
         {rulesPath && (
           <div className="rounded-xl px-3.5 py-2 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] text-[11px] mono text-[var(--text-secondary)] break-all">
             {rulesPath}
+          </div>
+        )}
+        {ruleAudits.length > 0 && (
+          <div className="space-y-1.5">
+            {ruleAudits.map((r) => (
+              <div
+                key={r.id}
+                className="rounded-xl px-3.5 py-2 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] flex items-center justify-between gap-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-medium text-[var(--text-primary)] truncate">
+                    {r.label} <span className="mono text-[10.5px] text-[var(--text-muted)]">({r.id})</span>
+                  </div>
+                  <div className="text-[10.5px] mono text-[var(--text-muted)] truncate">
+                    {r.resolved_path}
+                  </div>
+                </div>
+                <span
+                  className={`badge shrink-0 ${
+                    r.status === "ready"
+                      ? "badge-green"
+                      : r.status === "blocked"
+                        ? "badge-rose"
+                        : "badge-neutral"
+                  }`}
+                >
+                  {r.status === "ready"
+                    ? r.detail
+                    : r.status === "blocked"
+                      ? `已拦截：${r.detail}`
+                      : "目录不存在"}
+                </span>
+              </div>
+            ))}
           </div>
         )}
         {rulesFeedback && (
@@ -556,7 +776,7 @@ export function SettingsPage({
           <div className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] space-y-0.5">
             <div className="text-[11px] text-[var(--text-muted)]">当前版本与许可</div>
             <div className="mono text-[var(--text-primary)] font-medium">
-              Dustpan v{runtimeInfo?.version ?? "0.4.0"} ({runtimeInfo?.os_arch ?? "x86_64"}) · GNU AGPL-3.0
+              Dustpan v{runtimeInfo?.version ?? "0.5.0"} ({runtimeInfo?.os_arch ?? "x86_64"}) · GNU AGPL-3.0
             </div>
           </div>
           <div className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] space-y-0.5">
@@ -602,6 +822,67 @@ export function SettingsPage({
           <div className="rounded-xl px-3.5 py-2.5 bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] flex items-center gap-2 text-xs text-[var(--accent-amber)]">
             <ShieldAlert className="w-4 h-4 shrink-0" />
             <span>{updateError}</span>
+          </div>
+        )}
+      </section>
+
+      {/* 本地配置迁移（JSON 导出 / 导入） */}
+      <section
+        data-testid="config-migration-card"
+        className="glass-card rounded-2xl p-5 space-y-3"
+      >
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div className="space-y-1">
+            <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+              <Download className="w-4 h-4 text-[var(--accent-blue)]" />
+              <span>本地配置迁移（导出 / 导入 JSON）</span>
+            </div>
+            <p className="text-xs text-[var(--text-muted)]">
+              一键备份或恢复当前扫描根目录、排除路径、自定义模型目录、自定义扫描预设及主题偏好（不包含清理日志与凭据）。
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleExportClick}
+              className="btn-glass px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>导出配置 JSON</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="btn-glass px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>导入配置 JSON</span>
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={handleImportFileChange}
+              className="hidden"
+              data-testid="config-import-input"
+            />
+          </div>
+        </div>
+        {configFeedback && (
+          <div
+            data-testid="config-migration-feedback"
+            className={`rounded-xl px-3.5 py-2 text-xs flex items-center gap-2 border ${
+              configFeedback.ok
+                ? "bg-[var(--accent-green-soft)] border-[var(--accent-green-border)] text-[var(--accent-green)]"
+                : "bg-[var(--accent-amber-soft)] border-[var(--accent-amber-border)] text-[var(--accent-amber)]"
+            }`}
+          >
+            {configFeedback.ok ? (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{configFeedback.text}</span>
           </div>
         )}
       </section>

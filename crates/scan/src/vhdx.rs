@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use agentsweep_core::{Action, Confidence, Issue, ReclaimItem, Thing, ThingKind, Tier, human};
 use agentsweep_fs as wfs;
@@ -363,11 +364,184 @@ fn scan_candidates(candidates: Vec<VhdxCandidate>, cfg: &ScanConfig) -> Vec<Thin
     things
 }
 
-/// 扫描本机 WSL2 与 Docker Desktop 虚拟磁盘（仅只读体检与指引）。
+/// 解析 Docker CLI 输出的体积字符串（如 `12.4GB (85%)`、`480MB`、`1.2kB`）为字节数。
+#[must_use]
+pub fn parse_docker_size(raw: &str) -> u64 {
+    let token = raw.split_whitespace().next().unwrap_or("").trim();
+    if token.is_empty() || token == "0B" {
+        return 0;
+    }
+    let split_idx = token
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(token.len());
+    let num: f64 = token[..split_idx].parse().unwrap_or(0.0);
+    let unit = token[split_idx..].trim().to_ascii_lowercase();
+    let mult = match unit.as_str() {
+        "b" | "" => 1.0,
+        "kb" | "kib" => 1_000.0,
+        "mb" | "mib" => 1_000_000.0,
+        "gb" | "gib" => 1_000_000_000.0,
+        "tb" | "tib" => 1_000_000_000_000.0,
+        _ => 1.0,
+    };
+    (num * mult).max(0.0) as u64
+}
+
+/// 解析 `docker system df --format "{{json .}}"` 的 NDJSON 输出，生成 BuildKit 与悬空镜像清理项。
+#[must_use]
+pub fn parse_docker_df_ndjson(output: &str, min_bytes: u64) -> Option<Thing> {
+    let mut items = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let kind = val.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+        let reclaimable_raw = val
+            .get("Reclaimable")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let size_raw = val.get("Size").and_then(|v| v.as_str()).unwrap_or("");
+        let reclaimable = parse_docker_size(reclaimable_raw);
+        let size = parse_docker_size(size_raw).max(reclaimable);
+        if reclaimable < min_bytes {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(size);
+
+        if kind.eq_ignore_ascii_case("Build Cache") {
+            items.push(ReclaimItem {
+                id: "docker:build-cache".to_string(),
+                label: "Docker BuildKit 构建缓存".to_string(),
+                tier: Tier::Regenerable,
+                bytes: size,
+                estimate: reclaimable,
+                estimate_is_lower_bound: false,
+                path: None,
+                action: Action::Command {
+                    argv: vec![
+                        "docker".to_string(),
+                        "builder".to_string(),
+                        "prune".to_string(),
+                        "-f".to_string(),
+                    ],
+                    cwd: None,
+                    targets: Vec::new(),
+                },
+                restore: Some("下次 docker build 会按需重新构建缓存层".to_string()),
+                reason: format!(
+                    "docker system df 报告 Build Cache 可回收 {reclaimable_raw}，清理不影响运行中的容器与已有镜像"
+                ),
+                preselected: false,
+                confidence: Confidence::High,
+                rule_id: "docker-build-cache".to_string(),
+                warnings: vec![
+                    "清理后若需把宿主机 docker_data.vhdx 体积真正缩小，请在虚拟磁盘抽屉使用「引导压缩」".to_string(),
+                ],
+                covers: Vec::new(),
+            });
+        } else if kind.eq_ignore_ascii_case("Images") {
+            items.push(ReclaimItem {
+                id: "docker:dangling-images".to_string(),
+                label: "Docker 悬空镜像层（dangling）".to_string(),
+                tier: Tier::Yours,
+                bytes: size,
+                estimate: reclaimable,
+                estimate_is_lower_bound: false,
+                path: None,
+                action: Action::Command {
+                    argv: vec![
+                        "docker".to_string(),
+                        "image".to_string(),
+                        "prune".to_string(),
+                        "-f".to_string(),
+                    ],
+                    cwd: None,
+                    targets: Vec::new(),
+                },
+                restore: Some("仅移除无标签的 <none> 悬空层，已命名镜像不受影响".to_string()),
+                reason: format!(
+                    "docker system df 报告镜像层有 {reclaimable_raw} 可回收；仅执行保守的 `docker image prune -f`（不加 -a）"
+                ),
+                preselected: false,
+                confidence: Confidence::Medium,
+                rule_id: "docker-dangling-images".to_string(),
+                warnings: vec![
+                    "仅清理无标签悬空层，实际释放量取决于悬空层占比；如需缩容宿主机磁盘请随后压缩 .vhdx".to_string(),
+                ],
+                covers: Vec::new(),
+            });
+        }
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+
+    Some(Thing {
+        id: "docker:engine-df".to_string(),
+        kind: ThingKind::VirtualDisk,
+        title: "Docker 引擎缓存（在线探测）".to_string(),
+        path: "docker://local-engine".to_string(),
+        bytes: total_bytes,
+        last_active: None,
+        activity_source: "docker system df".to_string(),
+        age_days: Some(0.0),
+        detail: Some(format!("{} 类可回收引擎层 · 需 Docker 运行中", items.len())),
+        markers: vec!["Docker Engine".to_string()],
+        items,
+    })
+}
+
+/// 带严格 2.5 秒超时保护的 `docker system df` 探测（守护进程未启动或卡死时秒级跳过）。
+fn probe_docker_engine_df(cfg: &ScanConfig) -> Option<Thing> {
+    let resolved = wfs::resolve_tool("docker")?;
+    let (exe, prefix_args) = resolved.split_first()?;
+    let mut cmd = wfs::silent_command(exe);
+    cmd.args(prefix_args);
+    cmd.args(["system", "df", "--format", "{{json .}}"]);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let out = child.wait_with_output().ok()?;
+                let text = String::from_utf8_lossy(&out.stdout);
+                return parse_docker_df_ndjson(&text, cfg.min_vhdx_bytes);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// 扫描本机 WSL2 与 Docker Desktop 虚拟磁盘（只读体检），并在 Docker 在线时附带探测引擎缓存。
 #[must_use]
 pub fn scan_vhdx(cfg: &ScanConfig) -> (Vec<Thing>, Vec<Issue>) {
     let candidates = discover_vhdx_candidates();
-    (scan_candidates(candidates, cfg), Vec::new())
+    let mut things = scan_candidates(candidates, cfg);
+    if let Some(docker_df) = probe_docker_engine_df(cfg) {
+        things.push(docker_df);
+    }
+    (things, Vec::new())
 }
 
 #[cfg(test)]
@@ -437,5 +611,23 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Lxss\{3333-4444}
         assert!(excluded.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_docker_df_sizes_and_ndjson() {
+        assert_eq!(parse_docker_size("12.4GB (85%)"), 12_400_000_000);
+        assert_eq!(parse_docker_size("480MB"), 480_000_000);
+        assert_eq!(parse_docker_size("0B"), 0);
+
+        let sample = r#"
+{"Type":"Images","TotalCount":"6","Active":"2","Size":"14.2GB","Reclaimable":"4.5GB (31%)"}
+{"Type":"Build Cache","TotalCount":"42","Active":"0","Size":"8.6GB","Reclaimable":"8.6GB (100%)"}
+{"Type":"Local Volumes","TotalCount":"3","Active":"3","Size":"2.1GB","Reclaimable":"0B (0%)"}
+"#;
+        let thing = parse_docker_df_ndjson(sample, 100_000_000).expect("should parse docker df");
+        assert_eq!(thing.items.len(), 2);
+        assert!(thing.items.iter().all(|i| !i.preselected));
+        assert!(thing.items.iter().any(|i| i.id == "docker:build-cache"));
+        assert!(thing.items.iter().any(|i| i.id == "docker:dangling-images"));
     }
 }

@@ -118,6 +118,21 @@ export interface ScanDiff {
   top_risers: RiserItem[];
 }
 
+export interface SnapshotPoint {
+  ts: number;
+  total_reclaimable: number;
+  total_guide_bytes: number;
+}
+
+export interface CustomRuleAudit {
+  id: string;
+  label: string;
+  resolved_path: string;
+  status: "ready" | "missing" | "blocked";
+  detail: string;
+  bytes: number;
+}
+
 export interface VhdxCompactProbe {
   path: string;
   exists: boolean;
@@ -226,3 +241,19 @@ export type NavSection =
   | "settings";
 
 export type ColorSchemePref = "system" | "light" | "dark";
+
+export interface VolumeUsage {
+  drive: string;
+  total_bytes: number;
+  free_bytes: number;
+  used_bytes: number;
+  used_pct: number;
+}
+
+export interface ExportedConfig {
+  schema: "dustpan-config/v1";
+  exported_at: string;
+  theme: ColorSchemePref;
+  scan_req: ScanRequest;
+  custom_presets: ScanPreset[];
+}

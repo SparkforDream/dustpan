@@ -42,7 +42,8 @@ pub use combo::{
     venv_restore_hint,
 };
 pub use custom_rules::{
-    default_custom_rules_path, ensure_sample_rules_file, scan_custom_rules,
+    CustomRuleAudit, audit_custom_rules, default_custom_rules_path, ensure_sample_rules_file,
+    scan_custom_rules,
 };
 pub use frames::scan_frames;
 pub use models::scan_models;

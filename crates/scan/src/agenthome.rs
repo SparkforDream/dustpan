@@ -165,6 +165,10 @@ const AGENTS: &[(&str, &str)] = &[
     (".cursor", "Cursor"),
     (".continue", "Continue"),
     (".aider", "Aider"),
+    (".opencode", "OpenCode"),
+    (".goose", "Goose"),
+    (".roo", "Roo Code"),
+    (".cline", "Cline"),
 ];
 
 /// Electron / AI IDE 在 AppData 下严格可重建的缓存与日志子目录。
@@ -257,6 +261,12 @@ const IDE_APPS: &[IdeAppSpec] = &[
         id: "kiro-ide",
         name: "Kiro IDE",
         roaming_dir: "Kiro",
+        local_updater_rel: None,
+    },
+    IdeAppSpec {
+        id: "antigravity-ide",
+        name: "Antigravity IDE",
+        roaming_dir: "Antigravity",
         local_updater_rel: None,
     },
 ];
@@ -407,8 +417,131 @@ pub fn scan_agent_home(cfg: &ScanConfig) -> (Vec<Thing>, Vec<Issue>) {
     // 扫描 JetBrains IDE 旧版 LocalAppData 缓存与日志（绝不触碰 Roaming 配置目录）
     scan_jetbrains_caches(cfg, &exclude_keys, &mut things);
 
+    // 扫描 Cursor / VS Code / Windsurf / Trae / Antigravity 官方 `.obsolete` 标记的旧版扩展残留
+    scan_ide_obsolete_extensions(&home, cfg, &exclude_keys, &mut things);
+
     things.sort_by_key(|x| std::cmp::Reverse(x.reclaimable()));
     (things, issues)
+}
+
+/// 解析 VS Code / Cursor 系 `extensions/.obsolete` JSON，仅返回安全无路径穿越的旧扩展目录名。
+#[must_use]
+pub fn parse_obsolete_extensions(json_text: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        return Vec::new();
+    };
+    let Some(obj) = val.as_object() else {
+        return Vec::new();
+    };
+    obj.iter()
+        .filter_map(|(k, v)| {
+            if v.as_bool() != Some(true) {
+                return None;
+            }
+            if k.is_empty()
+                || k.contains(['/', '\\'])
+                || k.contains("..")
+                || k.starts_with('.')
+            {
+                return None;
+            }
+            Some(k.clone())
+        })
+        .collect()
+}
+
+fn scan_ide_obsolete_extensions(
+    home: &str,
+    cfg: &ScanConfig,
+    exclude_keys: &[String],
+    things: &mut Vec<Thing>,
+) {
+    const EXT_ROOTS: &[(&str, &str, &str)] = &[
+        ("cursor", "Cursor 扩展旧版残留", r".cursor\extensions"),
+        ("vscode", "VS Code 扩展旧版残留", r".vscode\extensions"),
+        ("windsurf", "Windsurf 扩展旧版残留", r".windsurf\extensions"),
+        ("trae", "Trae 扩展旧版残留", r".trae\extensions"),
+        ("trae-cn", "Trae CN 扩展旧版残留", r".trae-cn\extensions"),
+        ("antigravity", "Antigravity 扩展旧版残留", r".antigravity\extensions"),
+    ];
+
+    let opts = wfs::WalkOptions {
+        budget: cfg.budget,
+        ..Default::default()
+    };
+
+    for &(slug, title, rel) in EXT_ROOTS {
+        let ext_root = format!("{home}\\{rel}");
+        if !wfs::is_dir(&ext_root) || wfs::is_excluded(&ext_root, exclude_keys) {
+            continue;
+        }
+        let obsolete_file = format!("{ext_root}\\.obsolete");
+        let Ok(raw) = std::fs::read_to_string(wfs::long_path(&obsolete_file)) else {
+            continue;
+        };
+        let names = parse_obsolete_extensions(&raw);
+        if names.is_empty() {
+            continue;
+        }
+
+        let mut paths = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut newest: Option<f64> = None;
+        for name in names {
+            let full = format!("{ext_root}\\{name}");
+            if !wfs::is_dir(&full) || wfs::is_excluded(&full, exclude_keys) {
+                continue;
+            }
+            let (res, _) = wfs::walk_tree(&full, &opts);
+            total_bytes = total_bytes.saturating_add(res.bytes);
+            if let Some(t) = res.newest {
+                newest = Some(newest.map_or(t, |cur| cur.max(t)));
+            }
+            paths.push(full);
+        }
+        if paths.is_empty() || total_bytes < MIN_AGENT_BYTES {
+            continue;
+        }
+        let recent = newest.is_some_and(|t| cfg.now - t < RECENT_SECONDS);
+        let mut warnings = vec![format!(
+            "仅清理 IDE 官方 .obsolete 清单中标记废弃的 {} 个旧版目录",
+            paths.len()
+        )];
+        if recent {
+            warnings.push("7 天内有扩展更新，建议重启 IDE 后再清理".to_string());
+        }
+        let item = ReclaimItem {
+            id: format!("ide:{slug}:obsolete-extensions"),
+            label: format!("已废弃旧版扩展目录（{} 个）", paths.len()),
+            tier: Tier::Lossless,
+            bytes: total_bytes,
+            estimate: total_bytes,
+            estimate_is_lower_bound: false,
+            path: paths.first().cloned(),
+            action: Action::Delete { paths },
+            restore: Some("属于已升级或已卸载扩展的废弃副本，不影响当前已安装扩展".to_string()),
+            reason: "依据编辑器自动写入的 extensions\\.obsolete 精确匹配，零误删风险".to_string(),
+            preselected: !recent,
+            confidence: Confidence::High,
+            rule_id: "ide-obsolete-extensions".to_string(),
+            warnings,
+            covers: Vec::new(),
+        };
+
+        things.push(Thing {
+            id: format!("ide:{slug}:obsolete"),
+            kind: ThingKind::AgentData,
+            title: title.to_string(),
+            path: ext_root,
+            bytes: total_bytes,
+            last_active: None,
+            activity_source: ".obsolete 清单".to_string(),
+            age_days: newest.map(|t| ((cfg.now - t) / 86400.0).max(0.0)),
+            detail: Some("IDE 标记废弃扩展残留 · 当前扩展 100% 保护".to_string()),
+            markers: vec!["AI IDE".to_string()],
+            items: vec![item],
+        });
+    }
 }
 
 /// 解析 JetBrains 目录名（如 `PyCharm2024.3` -> `("PyCharm", [2024, 3])`）。
@@ -827,5 +960,17 @@ mod tests {
         );
         assert_eq!(parse_jetbrains_version("Toolbox"), None);
         assert_eq!(parse_jetbrains_version("consentOptions"), None);
+    }
+
+    #[test]
+    fn parses_ide_obsolete_extensions_json_safely() {
+        let json = r#"{
+            "ms-python.python-2024.1.0": true,
+            "active.ext-1.0.0": false,
+            "..\\escape": true,
+            "nested/bad": true
+        }"#;
+        let parsed = parse_obsolete_extensions(json);
+        assert_eq!(parsed, vec!["ms-python.python-2024.1.0".to_string()]);
     }
 }

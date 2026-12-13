@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetCompressedFileSizeW,
-    GetDiskFreeSpaceW, GetFileInformationByHandle,
+    GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW, GetFileInformationByHandle,
+    GetLogicalDrives,
 };
 
 /// 需要精确占用时才问 `GetCompressedFileSizeW` 的属性位。
@@ -1019,6 +1020,69 @@ pub fn dir_has_locked_file(root: &str, max_checks: usize) -> bool {
     false
 }
 
+/// Win32 `GetDriveTypeW` 返回值：本地固定磁盘（排除光驱、网络映射盘与可移动盘）。
+const DRIVE_FIXED: u32 = 3;
+
+/// 本地固定逻辑卷的空间使用快照（零子进程，直接调用 Win32 API）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeUsage {
+    /// 盘符，如 `"C:"`、`"D:"`。
+    pub drive: String,
+    /// 卷总容量（字节）。
+    pub total_bytes: u64,
+    /// 当前用户可用余量（字节）。
+    pub free_bytes: u64,
+    /// 已用空间（字节）。
+    pub used_bytes: u64,
+    /// 已用百分比（0.0 ~ 100.0，保留一位小数）。
+    pub used_pct: f64,
+}
+
+/// 枚举本机所有固定磁盘卷及其容量与余量。
+pub fn list_fixed_volumes() -> Vec<VolumeUsage> {
+    let mut out = Vec::new();
+    // SAFETY: `GetLogicalDrives` 无参数，仅返回 26 位盘符掩码。
+    let mask = unsafe { GetLogicalDrives() };
+    for idx in 0..26u32 {
+        if (mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + idx as u8) as char;
+        let root_utf16: [u16; 4] = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        // SAFETY: `root_utf16` 为合法的以 NUL 结尾的 UTF-16 卷根路径（如 `C:\`）。
+        let kind = unsafe { GetDriveTypeW(root_utf16.as_ptr()) };
+        if kind != DRIVE_FIXED {
+            continue;
+        }
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        // SAFETY: 传入有效 NUL 结尾路径及三个有效的 u64 输出指针。
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                root_utf16.as_ptr(),
+                &mut avail,
+                &mut total,
+                &mut total_free,
+            )
+        };
+        if ok == 0 || total == 0 {
+            continue;
+        }
+        let free_bytes = avail.min(total);
+        let used_bytes = total.saturating_sub(free_bytes);
+        let used_pct = ((used_bytes as f64 / total as f64) * 1000.0).round() / 10.0;
+        out.push(VolumeUsage {
+            drive: format!("{letter}:"),
+            total_bytes: total,
+            free_bytes,
+            used_bytes,
+            used_pct,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1293,5 +1357,18 @@ mod tests {
         assert_eq!(single.dirs, parallel.dirs);
         assert_eq!(single.bytes, parallel.bytes);
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn lists_fixed_volumes_on_windows() {
+        let vols = list_fixed_volumes();
+        assert!(!vols.is_empty(), "expected at least one fixed volume");
+        for v in &vols {
+            assert!(v.drive.len() == 2 && v.drive.ends_with(':'));
+            assert!(v.total_bytes > 0);
+            assert!(v.free_bytes <= v.total_bytes);
+            assert_eq!(v.used_bytes, v.total_bytes - v.free_bytes);
+            assert!((0.0..=100.0).contains(&v.used_pct));
+        }
     }
 }

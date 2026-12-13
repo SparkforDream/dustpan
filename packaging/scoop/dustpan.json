@@ -1,12 +1,12 @@
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "AI Agent & developer semantic disk space analyzer and safe cleaner for Windows (Rust + Liquid Glass UI)",
   "homepage": "https://github.com/SparkforDream/dustpan",
   "license": "AGPL-3.0-only",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/SparkforDream/dustpan/releases/download/v0.4.0/Dustpan_0.4.0_x64-portable.zip",
-      "hash": "a1ce9298dffc369d70aa51d7a4034770478f92acb1853c5fe0c065c645104d90"
+      "url": "https://github.com/SparkforDream/dustpan/releases/download/v0.5.0/Dustpan_0.5.0_x64-portable.zip",
+      "hash": "690a17c819afe018dbb22ff1dcc8dcd7ddcb7408638cef0d2c4c0cc7f9b331c4"
     }
   },
   "bin": [

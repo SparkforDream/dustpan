@@ -1,8 +1,10 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Bookmark,
   Bot,
   Box,
   Check,
+  ChevronDown,
   Copy,
   Film,
   Folder,
@@ -17,6 +19,7 @@ import {
   Moon,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings,
   ShieldCheck,
   Square,
@@ -29,16 +32,25 @@ import {
   getDefaultRoots,
   getLastScanDiff,
   getRuntimeInfo,
+  getScanHistory,
+  getVolumeUsage,
   isTauriRuntime,
   loadJournal,
+  openCustomRulesFile,
+  openRecycleBin,
   previewPlan,
   runScan,
   subscribeScanProgress,
 } from "./api/engine";
+import { CommandPalette } from "./components/CommandPalette";
 import { EvidenceDrawer } from "./components/EvidenceDrawer";
 import { PlanExecuteModal } from "./components/PlanExecuteModal";
 import { ScanLaunchView } from "./components/ScanLaunchView";
 import { VhdxCompactModal } from "./components/VhdxCompactModal";
+import {
+  buildSanitizedAuditMarkdown,
+  downloadMarkdownFile,
+} from "./utils/exportReport";
 import { APP_NAME, PROTECTED_GUARDRAILS } from "./config/brand";
 import { PREVIEW_REPORT } from "./data/demoReport";
 import { useSmoothProgress } from "./hooks/useSmoothProgress";
@@ -48,6 +60,7 @@ import { OverviewPage } from "./pages/OverviewPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import type {
   ColorSchemePref,
+  ExportedConfig,
   JournalEntry,
   NavSection,
   Outcome,
@@ -59,7 +72,9 @@ import type {
   ScanPreset,
   ScanProgress,
   ScanRequest,
+  SnapshotPoint,
   Thing,
+  VolumeUsage,
 } from "./types";
 import {
   collectCoveredIds,
@@ -319,7 +334,12 @@ export default function App() {
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null);
   const [lastScanMs, setLastScanMs] = useState<number | null>(null);
   const [scanDiff, setScanDiff] = useState<ScanDiff | null>(null);
+  const [scanHistory, setScanHistory] = useState<SnapshotPoint[]>([]);
+  const [volumes, setVolumes] = useState<VolumeUsage[]>([]);
   const [customPresets, setCustomPresets] = useState<ScanPreset[]>(loadSavedPresets);
+  const [presetMenuOpen, setPresetMenuOpen] = useState(false);
+  const presetRef = useRef<HTMLDivElement>(null);
+  const [cmdOpen, setCmdOpen] = useState(false);
   const [vhdxCompactTarget, setVhdxCompactTarget] = useState<{
     path: string;
     title: string;
@@ -382,6 +402,17 @@ export default function App() {
       unlisten?.();
     };
   }, [nativeMode]);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, []);
 
   useEffect(() => {
     if (!shieldOpen) return;
@@ -494,9 +525,19 @@ export default function App() {
     }
   }, []);
 
+  const refreshVolumes = useCallback(async () => {
+    try {
+      const list = await getVolumeUsage();
+      setVolumes(list);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   const handleExecCompleted = useCallback(
     (outcomes: Outcome[]) => {
       refreshJournal();
+      void refreshVolumes();
       const doneIds = new Set(
         outcomes.filter((o) => o.status === "done").map((o) => o.item_id)
       );
@@ -531,7 +572,7 @@ export default function App() {
       });
       setInspected((cur) => (cur && doneIds.has(cur.item.id) ? null : cur));
     },
-    [refreshJournal]
+    [refreshJournal, refreshVolumes]
   );
 
   const triggerScan = useCallback(
@@ -566,6 +607,9 @@ export default function App() {
         getLastScanDiff()
           .then(setScanDiff)
           .catch(() => {});
+        getScanHistory(14)
+          .then(setScanHistory)
+          .catch(() => {});
       } catch (e) {
         setScanError(String(e));
       } finally {
@@ -583,8 +627,12 @@ export default function App() {
       unlisten = fn;
     });
     refreshJournal();
+    void refreshVolumes();
     getRuntimeInfo()
       .then(setRuntimeInfo)
+      .catch(() => {});
+    getScanHistory(14)
+      .then(setScanHistory)
       .catch(() => {});
     if (nativeMode) {
       getDefaultRoots()
@@ -598,7 +646,7 @@ export default function App() {
     return () => {
       unlisten?.();
     };
-  }, [nativeMode, refreshJournal]);
+  }, [nativeMode, refreshJournal, refreshVolumes]);
 
   const stats = useMemo(
     () =>
@@ -710,6 +758,67 @@ export default function App() {
       }
     },
     [scanReq, handleChangeScanReq, triggerScan]
+  );
+
+  const handleExportAudit = useCallback(() => {
+    if (!report) return;
+    const md = buildSanitizedAuditMarkdown(
+      report,
+      runtimeInfo,
+      scanDiff,
+      lastScanMs ?? runtimeInfo?.last_scan_ms ?? null
+    );
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadMarkdownFile(`dustpan-audit-${stamp}.md`, md);
+  }, [report, runtimeInfo, scanDiff, lastScanMs]);
+
+  const handleExportConfig = useCallback(() => {
+    const payload: ExportedConfig = {
+      schema: "dustpan-config/v1",
+      exported_at: new Date().toISOString(),
+      theme,
+      scan_req: scanReq,
+      custom_presets: customPresets,
+    };
+    const json = JSON.stringify(payload, null, 2);
+    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `dustpan-config-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [theme, scanReq, customPresets]);
+
+  const handleImportConfig = useCallback(
+    (cfg: ExportedConfig): { presetsAdded: number } => {
+      handleThemeChange(cfg.theme);
+      handleChangeScanReq(cfg.scan_req);
+      let presetsAdded = 0;
+      if (cfg.custom_presets.length > 0) {
+        const existingNames = new Set(
+          customPresets.map((p) => p.name.trim().toLowerCase())
+        );
+        const toAdd = cfg.custom_presets.filter(
+          (p) => !existingNames.has(p.name.trim().toLowerCase())
+        );
+        presetsAdded = toAdd.length;
+        if (toAdd.length > 0) {
+          const merged = [...customPresets, ...toAdd];
+          setCustomPresets(merged);
+          try {
+            localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(merged));
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      return { presetsAdded };
+    },
+    [customPresets, handleChangeScanReq, handleThemeChange]
   );
 
   const handleBatchSelect = useCallback((ids: string[], select: boolean) => {
@@ -838,6 +947,42 @@ export default function App() {
               <span className="mono truncate">{rootsSummary}</span>
             </button>
 
+            {/* 顶栏快速预设下拉切换 */}
+            <div className="relative" ref={presetRef}>
+              <button
+                type="button"
+                onClick={() => setPresetMenuOpen((v) => !v)}
+                title="快速切换扫描预设"
+                className="glass-pill px-2.5 py-1 rounded-full text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1 cursor-pointer"
+              >
+                <Bookmark className="w-3 h-3 text-[var(--accent-blue)] shrink-0" />
+                <span>预设</span>
+                <ChevronDown className="w-3 h-3 opacity-60" />
+              </button>
+              {presetMenuOpen && (
+                <div className="glass-floating absolute left-0 top-9 w-60 rounded-2xl p-2 z-50 animate-in space-y-1">
+                  {allPresets.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        setPresetMenuOpen(false);
+                        handleApplyPreset(p, true);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl text-left text-xs hover:bg-[var(--glass-inset)] flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="font-medium text-[var(--text-primary)] truncate">
+                        {p.name}
+                      </span>
+                      <span className="text-[10px] text-[var(--accent-blue)] shrink-0">
+                        开扫
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {scanning && scanProgress && (
               <div className="glass-pill px-2.5 py-1 rounded-full text-[11px] text-[var(--accent-blue)] flex items-center gap-1.5">
                 <Loader2 className="w-3 h-3 animate-spin" />
@@ -856,6 +1001,15 @@ export default function App() {
 
           {/* 右侧：克制动作按钮 + Windows 窗口控制 */}
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              title="打开快捷命令面板 (Ctrl+K)"
+              className="glass-pill px-2.5 py-1 rounded-full text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+            >
+              <Search className="w-3 h-3" />
+              <span className="mono">Ctrl+K</span>
+            </button>
             <button
               type="button"
               onClick={() => triggerScan(scanReq)}
@@ -1117,11 +1271,14 @@ export default function App() {
                   lastScanMs={lastScanMs ?? runtimeInfo?.last_scan_ms ?? null}
                   cumulativeFreedBytes={cumulativeFreedBytes}
                   scanDiff={scanDiff}
+                  scanHistory={scanHistory}
+                  volumes={volumes}
                   onNavigate={(s) => {
                     setSection(s);
                     setInspected(null);
                   }}
                   onStartPreview={handleOpenPreview}
+                  onExportAudit={handleExportAudit}
                 />
               )}
 
@@ -1164,6 +1321,8 @@ export default function App() {
                   theme={theme}
                   onChangeTheme={handleThemeChange}
                   runtimeInfo={runtimeInfo}
+                  onExportConfig={handleExportConfig}
+                  onImportConfig={handleImportConfig}
                 />
               )}
             </div>
@@ -1263,10 +1422,29 @@ export default function App() {
           onClose={() => setVhdxCompactTarget(null)}
           onCompleted={() => {
             refreshJournal();
+            void refreshVolumes();
             void triggerScan(scanReq);
           }}
         />
       )}
+
+      {/* Ctrl+K 快捷命令面板 */}
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        report={report}
+        presets={allPresets}
+        onTriggerScan={() => void triggerScan(scanReq)}
+        onApplyPreset={(p) => handleApplyPreset(p, true)}
+        onExportAudit={handleExportAudit}
+        onOpenRecycleBin={() => void openRecycleBin()}
+        onToggleTheme={quickToggleTheme}
+        onOpenCustomRules={() => void openCustomRulesFile()}
+        onJumpToItem={(sec, thing, item) => {
+          setSection(sec);
+          setInspected({ thing, item });
+        }}
+      />
     </div>
   );
 }

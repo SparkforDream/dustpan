@@ -5,6 +5,7 @@ import {
   Box,
   CheckCircle2,
   Clock,
+  Download,
   Film,
   FolderGit2,
   GlobeLock,
@@ -15,7 +16,13 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
-import type { NavSection, Report, ScanDiff } from "../types";
+import type {
+  NavSection,
+  Report,
+  ScanDiff,
+  SnapshotPoint,
+  VolumeUsage,
+} from "../types";
 import {
   collectCoveredIds,
   computeReportStats,
@@ -31,8 +38,11 @@ interface OverviewPageProps {
   lastScanMs: number | null;
   cumulativeFreedBytes: number;
   scanDiff: ScanDiff | null;
+  scanHistory: SnapshotPoint[];
+  volumes: VolumeUsage[];
   onNavigate: (sec: NavSection) => void;
   onStartPreview: () => void;
+  onExportAudit: () => void;
 }
 
 const MODULE_DEFS: Array<{
@@ -115,8 +125,11 @@ export function OverviewPage({
   lastScanMs,
   cumulativeFreedBytes,
   scanDiff,
+  scanHistory,
+  volumes,
   onNavigate,
   onStartPreview,
+  onExportAudit,
 }: OverviewPageProps) {
   const stats = computeReportStats(report, selectedIds);
   const covered = collectCoveredIds(report);
@@ -232,7 +245,16 @@ export function OverviewPage({
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onExportAudit}
+              title="导出脱敏 Markdown 磁盘体检报告"
+              className="glass-pill px-3.5 py-2.5 rounded-full text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 opacity-75" />
+              <span>导出体检单</span>
+            </button>
             {stats.userDecisionBytes > 0 && (
               <button
                 type="button"
@@ -313,38 +335,158 @@ export function OverviewPage({
         </div>
       </section>
 
-      {/* 空间暴涨追踪（较上次扫描净增 >= 20 MB 的项） */}
-      {scanDiff && scanDiff.top_risers.length > 0 && (
-        <section className="glass-card rounded-2xl p-4 space-y-2.5">
-          <div className="flex items-center justify-between px-1">
-            <span className="text-xs font-semibold text-[var(--accent-amber)] inline-flex items-center gap-1.5">
-              <TrendingUp className="w-3.5 h-3.5" />
-              <span>较上次扫描明显增长的大户</span>
+      {/* 本地固定卷实时磁盘余量 */}
+      {volumes.length > 0 && (
+        <section
+          data-testid="volume-usage-strip"
+          className="glass-card rounded-2xl p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+              <HardDrive className="w-3.5 h-3.5 text-[var(--accent-blue)]" />
+              <span>本地磁盘余量</span>
+            </div>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              清理或压缩虚拟磁盘后实时刷新
             </span>
-            <span className="text-[11px] text-[var(--text-muted)]">点击直达分类</span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-            {scanDiff.top_risers.slice(0, 3).map((r) => (
-              <button
-                key={r.id}
-                type="button"
-                onClick={() => onNavigate(sectionForKind(r.kind))}
-                className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] hover:border-[var(--accent-amber-border)] flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-[var(--text-primary)] truncate">
-                    {r.title}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {volumes.map((v) => {
+              const barColor =
+                v.used_pct >= 92
+                  ? "var(--accent-rose)"
+                  : v.used_pct >= 85
+                    ? "var(--accent-amber)"
+                    : "var(--accent-blue)";
+              return (
+                <div
+                  key={v.drive}
+                  className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold mono text-[var(--text-primary)]">
+                      {v.drive}
+                    </span>
+                    <span
+                      className="mono text-[11px] font-medium"
+                      style={{ color: barColor }}
+                    >
+                      已用 {v.used_pct.toFixed(1)}%
+                    </span>
                   </div>
-                  <div className="text-[10.5px] text-[var(--text-muted)] num">
-                    当前 {formatBytes(r.curr_bytes)}
+                  <div className="h-1.5 rounded-full overflow-hidden bg-[var(--glass-border-subtle)]">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${Math.min(100, Math.max(2, v.used_pct))}%`,
+                        background: barColor,
+                      }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] mono">
+                    <span>可用 {formatBytes(v.free_bytes)}</span>
+                    <span>共 {formatBytes(v.total_bytes)}</span>
                   </div>
                 </div>
-                <span className="text-xs font-semibold num text-[var(--accent-amber)] shrink-0">
-                  +{formatBytes(r.delta_bytes)}
-                </span>
-              </button>
-            ))}
+              );
+            })}
           </div>
+        </section>
+      )}
+
+      {/* 空间暴涨追踪（较上次扫描净增 >= 20 MB 的项） + 微型趋势折线图 */}
+      {(scanHistory.length >= 2 || (scanDiff && scanDiff.top_risers.length > 0)) && (
+        <section className="glass-card rounded-2xl p-4 space-y-3">
+          {scanHistory.length >= 2 && (() => {
+            const vals = scanHistory.map((p) => p.total_reclaimable);
+            const minV = Math.min(...vals);
+            const maxV = Math.max(...vals);
+            const span = Math.max(1, maxV - minV);
+            const W = 220;
+            const H = 38;
+            const pts = vals
+              .map((v, i) => {
+                const x = (i / (vals.length - 1)) * (W - 8) + 4;
+                const y = H - 5 - ((v - minV) / span) * (H - 10);
+                return `${x.toFixed(1)},${y.toFixed(1)}`;
+              })
+              .join(" ");
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-4 px-1">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    近期可回收空间趋势（最近 {scanHistory.length} 次扫描）
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] num">
+                    区间 {formatBytes(minV)} — {formatBytes(maxV)}
+                  </div>
+                </div>
+                <svg
+                  width={W}
+                  height={H}
+                  viewBox={`0 0 ${W} ${H}`}
+                  className="shrink-0 overflow-visible"
+                  aria-label="历史空间趋势折线图"
+                >
+                  <polyline
+                    fill="none"
+                    stroke="var(--accent-blue)"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={pts}
+                  />
+                  {vals.map((v, i) => {
+                    const x = (i / (vals.length - 1)) * (W - 8) + 4;
+                    const y = H - 5 - ((v - minV) / span) * (H - 10);
+                    return (
+                      <circle
+                        key={i}
+                        cx={x}
+                        cy={y}
+                        r={i === vals.length - 1 ? 3.5 : 2}
+                        fill={i === vals.length - 1 ? "var(--accent-blue)" : "var(--text-muted)"}
+                      />
+                    );
+                  })}
+                </svg>
+              </div>
+            );
+          })()}
+
+          {scanDiff && scanDiff.top_risers.length > 0 && (
+            <div className="space-y-2 pt-1 border-t border-[var(--glass-border-subtle)]">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-xs font-semibold text-[var(--accent-amber)] inline-flex items-center gap-1.5">
+                  <TrendingUp className="w-3.5 h-3.5" />
+                  <span>较上次扫描明显增长的大户</span>
+                </span>
+                <span className="text-[11px] text-[var(--text-muted)]">点击直达分类</span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                {scanDiff.top_risers.slice(0, 3).map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => onNavigate(sectionForKind(r.kind))}
+                    className="rounded-xl px-3.5 py-2.5 bg-[var(--glass-inset)] border border-[var(--glass-border-subtle)] hover:border-[var(--accent-amber-border)] flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+                        {r.title}
+                      </div>
+                      <div className="text-[10.5px] text-[var(--text-muted)] num">
+                        当前 {formatBytes(r.curr_bytes)}
+                      </div>
+                    </div>
+                    <span className="text-xs font-semibold num text-[var(--accent-amber)] shrink-0">
+                      +{formatBytes(r.delta_bytes)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
       )}
 

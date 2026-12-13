@@ -7,6 +7,7 @@ use std::path::Path;
 
 use agentsweep_core::{Action, Confidence, Issue, ReclaimItem, Thing, ThingKind, Tier};
 use agentsweep_fs as wfs;
+use serde::Serialize;
 
 use crate::{MIN_LIST_BYTES, RECENT_SECONDS, ScanConfig};
 
@@ -238,6 +239,78 @@ pub fn validate_target_path(path: &str) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CustomRuleAudit {
+    pub id: String,
+    pub label: String,
+    pub resolved_path: String,
+    pub status: &'static str,
+    pub detail: String,
+    pub bytes: u64,
+}
+
+/// 校验并返回用户 `rules.toml` 中每条规则的命中与安全状态（供设置页可视化展示）。
+#[must_use]
+pub fn audit_custom_rules(cfg: &ScanConfig) -> Vec<CustomRuleAudit> {
+    let path_str = cfg
+        .custom_rules_path
+        .clone()
+        .unwrap_or_else(default_custom_rules_path);
+    let Ok(content) = std::fs::read_to_string(&path_str) else {
+        return Vec::new();
+    };
+    let rules = parse_rules_toml(&content);
+    let mut out = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let resolved = rule
+            .env_var
+            .as_deref()
+            .and_then(|v| std::env::var(v).ok())
+            .map(|s| s.trim().trim_matches('"').to_string())
+            .filter(|s| !s.is_empty() && wfs::is_dir(s))
+            .unwrap_or_else(|| expand_env_tokens(&rule.path));
+
+        if let Err(reason) = validate_target_path(&resolved) {
+            out.push(CustomRuleAudit {
+                id: rule.id,
+                label: rule.label,
+                resolved_path: resolved,
+                status: "blocked",
+                detail: reason.to_string(),
+                bytes: 0,
+            });
+            continue;
+        }
+        if !wfs::is_dir(&resolved) {
+            out.push(CustomRuleAudit {
+                id: rule.id,
+                label: rule.label,
+                resolved_path: resolved,
+                status: "missing",
+                detail: "目录当前不存在或尚未创建".to_string(),
+                bytes: 0,
+            });
+            continue;
+        }
+        let (res, _) = wfs::walk_tree(
+            &resolved,
+            &wfs::WalkOptions {
+                budget: Some(20_000),
+                ..Default::default()
+            },
+        );
+        out.push(CustomRuleAudit {
+            id: rule.id,
+            label: rule.label,
+            resolved_path: resolved,
+            status: "ready",
+            detail: format!("安全通过 · 当前占用 {}", agentsweep_core::human(res.bytes)),
+            bytes: res.bytes,
+        });
+    }
+    out
 }
 
 /// 读取并扫描用户 `rules.toml` 中的外部自定义规则。

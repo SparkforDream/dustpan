@@ -1,6 +1,6 @@
 # WinGet Manifest Skeleton (submit to microsoft/winget-pkgs under manifests/s/SparkforDream/Dustpan/<version>/)
 PackageIdentifier: SparkforDream.Dustpan
-PackageVersion: 0.4.0
+PackageVersion: 0.5.0
 PackageLocale: zh-CN
 Publisher: SparkforDream
 PublisherUrl: https://github.com/SparkforDream
@@ -19,7 +19,7 @@ InstallerType: nullsoft
 Scope: user
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/SparkforDream/dustpan/releases/download/v0.4.0/Dustpan_0.4.0_x64-setup.exe
-    InstallerSha256: DAC8D6930C793ED4CA4329AA0B7C3C2802CAAEF174DA7D98D68681F6D29A3F95
+    InstallerUrl: https://github.com/SparkforDream/dustpan/releases/download/v0.5.0/Dustpan_0.5.0_x64-setup.exe
+    InstallerSha256: 3211F2656FF65E007D55B01350C78EDAE648D7C12E021AC96C0B0A5094A3CF3A
 ManifestType: singleton
 ManifestVersion: 1.6.0

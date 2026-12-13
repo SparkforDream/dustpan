@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { PREVIEW_JOURNAL, PREVIEW_REPORT } from "../data/demoReport";
 import type {
+  CustomRuleAudit,
   JournalEntry,
   Outcome,
   PlanItemPreview,
@@ -12,8 +13,10 @@ import type {
   ScanDiff,
   ScanProgress,
   ScanRequest,
+  SnapshotPoint,
   VhdxCompactProbe,
   VhdxCompactResult,
+  VolumeUsage,
 } from "../types";
 import { collectCoveredIds } from "../utils/format";
 
@@ -233,7 +236,7 @@ export async function getRuntimeInfo(): Promise<RuntimeInfo> {
     return invoke<RuntimeInfo>("get_runtime_info");
   }
   return {
-    version: "0.4.0",
+    version: "0.5.0",
     user_profile: "C:\\Users\\Developer",
     os_arch: "x86_64",
     last_scan_ms: null,
@@ -320,6 +323,36 @@ export async function openCustomRulesFile(): Promise<string> {
   return "C:\\Users\\dev\\AppData\\Local\\Dustpan\\rules.toml";
 }
 
+export async function getScanHistory(limit = 14): Promise<SnapshotPoint[]> {
+  if (isTauriRuntime()) {
+    return invoke<SnapshotPoint[]>("get_scan_history", { limit });
+  }
+  const now = Math.floor(Date.now() / 1000);
+  return [
+    { ts: now - 86400 * 12, total_reclaimable: 8_200_000_000, total_guide_bytes: 31_000_000_000 },
+    { ts: now - 86400 * 9, total_reclaimable: 10_400_000_000, total_guide_bytes: 33_500_000_000 },
+    { ts: now - 86400 * 6, total_reclaimable: 7_100_000_000, total_guide_bytes: 34_200_000_000 },
+    { ts: now - 86400 * 3, total_reclaimable: 11_300_000_000, total_guide_bytes: 36_800_000_000 },
+    { ts: now, total_reclaimable: 13_150_000_000, total_guide_bytes: 38_400_000_000 },
+  ];
+}
+
+export async function auditCustomRules(): Promise<CustomRuleAudit[]> {
+  if (isTauriRuntime()) {
+    return invoke<CustomRuleAudit[]>("audit_custom_rules_cmd");
+  }
+  return [
+    {
+      id: "my-comfy-temp",
+      label: "ComfyUI 临时输出缓存",
+      resolved_path: "D:\\ComfyUI\\temp",
+      status: "ready",
+      detail: "安全通过 · 当前占用 1.4 GB",
+      bytes: 1_400_000_000,
+    },
+  ];
+}
+
 function compareSemver(a: string, b: string): number {
   const parse = (v: string) =>
     v
@@ -363,4 +396,31 @@ export async function checkLatestRelease(currentVersion: string): Promise<Releas
     releaseUrl,
     publishedAt: data.published_at,
   };
+}
+
+export async function getVolumeUsage(): Promise<VolumeUsage[]> {
+  if (!isTauriRuntime()) {
+    const gib = 1024 ** 3;
+    const cTotal = 476 * gib;
+    const cFree = 64 * gib;
+    const dTotal = 953 * gib;
+    const dFree = 214 * gib;
+    return [
+      {
+        drive: "C:",
+        total_bytes: cTotal,
+        free_bytes: cFree,
+        used_bytes: cTotal - cFree,
+        used_pct: Math.round(((cTotal - cFree) / cTotal) * 1000) / 10,
+      },
+      {
+        drive: "D:",
+        total_bytes: dTotal,
+        free_bytes: dFree,
+        used_bytes: dTotal - dFree,
+        used_pct: Math.round(((dTotal - dFree) / dTotal) * 1000) / 10,
+      },
+    ];
+  }
+  return invoke<VolumeUsage[]>("get_volume_usage");
 }

@@ -8,16 +8,16 @@ use std::time::Instant;
 use agentsweep_core::Report;
 use agentsweep_exec::{
     Outcome, RunOptions, Status, execute,
-    history::{self, ScanDiff},
+    history::{self, ScanDiff, SnapshotPoint},
     journal,
     vhdx_compact::{self, VhdxCompactProbe, VhdxCompactResult},
 };
 use agentsweep_plan::{Plan, PlanItem, build_plan, digest};
 use agentsweep_scan::{
-    ScanConfig, default_custom_rules_path, ensure_sample_rules_file, filter_excluded_things,
-    refine_shared_things, scan_agent_home, scan_browser, scan_custom_rules, scan_frames,
-    scan_global_caches_with_progress, scan_models, scan_orphan_venvs, scan_projects,
-    scan_temp_dir, scan_vhdx, scan_worktrees,
+    CustomRuleAudit, ScanConfig, audit_custom_rules, default_custom_rules_path,
+    ensure_sample_rules_file, filter_excluded_things, refine_shared_things, scan_agent_home,
+    scan_browser, scan_custom_rules, scan_frames, scan_global_caches_with_progress, scan_models,
+    scan_orphan_venvs, scan_projects, scan_temp_dir, scan_vhdx, scan_worktrees,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -647,6 +647,23 @@ fn get_last_scan_diff(state: State<'_, AppState>) -> Option<ScanDiff> {
 }
 
 #[tauri::command]
+fn get_scan_history(limit: Option<usize>) -> Vec<SnapshotPoint> {
+    history::read_recent_points(limit.unwrap_or(14))
+}
+
+#[tauri::command]
+fn get_volume_usage() -> Vec<agentsweep_fs::VolumeUsage> {
+    agentsweep_fs::list_fixed_volumes()
+}
+
+#[tauri::command]
+async fn audit_custom_rules_cmd() -> Result<Vec<CustomRuleAudit>, String> {
+    tokio::task::spawn_blocking(|| audit_custom_rules(&ScanConfig::new(Vec::new())))
+        .await
+        .map_err(|e| format!("规则校验线程异常：{e}"))
+}
+
+#[tauri::command]
 async fn probe_vhdx_compact_cmd(path: String) -> Result<VhdxCompactProbe, String> {
     tokio::task::spawn_blocking(move || vhdx_compact::probe_vhdx_compact(&path))
         .await
@@ -752,6 +769,9 @@ fn main() {
             pick_directory,
             get_runtime_info,
             get_last_scan_diff,
+            get_scan_history,
+            get_volume_usage,
+            audit_custom_rules_cmd,
             probe_vhdx_compact_cmd,
             run_vhdx_compact_cmd,
             get_custom_rules_path,

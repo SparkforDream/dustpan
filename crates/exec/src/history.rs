@@ -42,6 +42,13 @@ pub struct RiserItem {
     pub delta_bytes: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotPoint {
+    pub ts: f64,
+    pub total_reclaimable: u64,
+    pub total_guide_bytes: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanDiff {
     pub prev_ts: Option<f64>,
@@ -158,6 +165,21 @@ fn write_snapshots_at(path: &Path, snaps: &[ScanSnapshot]) {
         }
     }
     let _ = std::fs::write(path, out);
+}
+
+/// 读取最近 N 次扫描的轻量趋势点（供总览微型折线图展示）。
+#[must_use]
+pub fn read_recent_points(limit: usize) -> Vec<SnapshotPoint> {
+    let history = read_snapshots_at(&snapshots_path());
+    let start = history.len().saturating_sub(limit);
+    history[start..]
+        .iter()
+        .map(|s| SnapshotPoint {
+            ts: s.ts,
+            total_reclaimable: s.total_reclaimable,
+            total_guide_bytes: s.total_guide_bytes,
+        })
+        .collect()
 }
 
 /// 记录本次扫描快照并返回与上一次扫描的趋势 Diff。
