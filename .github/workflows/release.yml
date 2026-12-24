@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: false
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Node & pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Run full verification gates
+        run: |
+          cargo test --workspace --lib --bins --test scan_tests --test edge_cases
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build CLI release binary
+        run: cargo build --release -p agentsweep-cli
+
+      - name: Build Desktop NSIS installer
+        working-directory: desktop
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          npx tauri build --bundles nsis
+
+      - name: Package portable ZIP and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          if (-not $tag -or $tag -eq "main") { $tag = "v1.0.0" }
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          $portable = "dist-release/dustpan-portable"
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item "desktop/src-tauri/target/release/dustpan.exe" "$portable/"
+          Copy-Item "target/release/agentsweep.exe" "$portable/"
+          Copy-Item -Recurse "examples" "$portable/examples"
+          Compress-Archive -Path "$portable/*" -DestinationPath "dist-release/Dustpan_${tag}_windows_x64_portable.zip" -Force
+          Remove-Item -Recurse -Force $portable
+
+          $nsis = Get-ChildItem "desktop/src-tauri/target/release/bundle/nsis/*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($nsis) { Copy-Item $nsis.FullName "dist-release/Dustpan_${tag}_x64-setup.exe" }
+          Copy-Item "target/release/agentsweep.exe" "dist-release/agentsweep_${tag}_windows_x64.exe"
+
+          Get-ChildItem "dist-release" -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Set-Content -Encoding UTF8 "dist-release/SHA256SUMS.txt"
+
+      - name: Validate Scoop & Winget packaging manifests
+        shell: pwsh
+        run: |
+          $scoop = Get-Content "packaging/scoop/dustpan.json" -Raw | ConvertFrom-Json
+          if (-not $scoop.version) { throw "Invalid scoop manifest" }
+          Get-ChildItem "packaging/winget/*.yaml" | ForEach-Object {
+            if ((Get-Content $_.FullName -Raw).Length -lt 50) { throw "Invalid winget manifest: $($_.Name)" }
+          }
+
+      - name: Upload GitHub Release assets
+        if: inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: dist-release/*

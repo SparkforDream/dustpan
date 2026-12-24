@@ -41,6 +41,16 @@ const PROTECTED: &[&str] = &[
     "meme-packs",
     "workspace",
     "storages",
+    "projects",
+    "skills",
+    "agents",
+    "brain",
+    "config",
+    "globalstorage",
+    "workspacestorage",
+    "models",
+    "blobs",
+    "manifests",
 ];
 
 /// 一条规则。
@@ -149,6 +159,12 @@ const RULES: &[Rule] = &[
         tier: Tier::Regenerable,
     },
     Rule {
+        path: ".token-monitor/rpc-cache/v1",
+        label: "Token 监控 RPC 缓存",
+        reason: "Gemini CLI / Antigravity 监控层的只读 RPC 缓存，删后自动重建",
+        tier: Tier::Regenerable,
+    },
+    Rule {
         path: "mcp-browser-profile",
         label: "浏览器自动化配置",
         reason: "MCP 用的独立浏览器配置；删了要重设登录",
@@ -169,6 +185,7 @@ const AGENTS: &[(&str, &str)] = &[
     (".goose", "Goose"),
     (".roo", "Roo Code"),
     (".cline", "Cline"),
+    (".lmstudio", "LM Studio"),
 ];
 
 /// Electron / AI IDE 在 AppData 下严格可重建的缓存与日志子目录。

@@ -1,0 +1,18 @@
+{
+  "api_version": "plugin-api/v1",
+  "id": "sample-stale-logs",
+  "name": "示例：过期日志扫描插件",
+  "version": "1.0.0",
+  "description": "演示 Dustpan plugin-api/v1 只读发现协议：在用户扫描根下查找 *.log.old / *.tmp.bak 冗余日志目录，绝不直接删除任何文件。",
+  "author": "SparkforDream",
+  "command": "powershell",
+  "args": [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "discover.ps1"
+  ],
+  "timeout_ms": 5000,
+  "enabled": false
+}

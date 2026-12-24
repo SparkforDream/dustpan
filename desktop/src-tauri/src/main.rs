@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use dustpan::updater;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -9,15 +11,26 @@ use agentsweep_core::Report;
 use agentsweep_exec::{
     Outcome, RunOptions, Status, execute,
     history::{self, ScanDiff, SnapshotPoint},
-    journal,
+    journal::{self, ReclaimStats},
+    locker::{self, LockingProcess},
+    safety,
+    sentinel::{self, SentinelCheckResult, SentinelConfig, SentinelStatus},
+    shell,
     vhdx_compact::{self, VhdxCompactProbe, VhdxCompactResult},
 };
 use agentsweep_plan::{Plan, PlanItem, build_plan, digest};
 use agentsweep_scan::{
-    CustomRuleAudit, ScanConfig, audit_custom_rules, default_custom_rules_path,
-    ensure_sample_rules_file, filter_excluded_things, refine_shared_things, scan_agent_home,
-    scan_browser, scan_custom_rules, scan_frames, scan_global_caches_with_progress, scan_models,
-    scan_orphan_venvs, scan_projects, scan_temp_dir, scan_vhdx, scan_worktrees,
+    CustomRuleAudit, CustomRulePack, DEFAULT_DUPLICATE_MIN_BYTES, DEFAULT_HEAVY_MIN_BYTES,
+    DuplicateReport, HeavyReport, OverridesSummary, PluginRunAudit, PluginSummary, ScanConfig,
+    apply_overrides, audit_custom_rules, default_custom_rules_dir, default_custom_rules_path,
+    default_plugins_dir, draft_rule_pack_toml, ensure_plugins_dir, ensure_rules_dir,
+    ensure_sample_overrides_file, ensure_sample_rules_file, filter_excluded_things,
+    import_custom_rule_pack, install_plugin_from_dir, list_custom_rule_packs, list_plugins,
+    load_overrides_summary, refine_shared_things, save_overrides_content, scan_agent_home,
+    scan_browser, scan_custom_rules, scan_duplicate_files, scan_frames,
+    scan_global_caches_with_progress, scan_heavy_uncovered, scan_models, scan_orphan_venvs,
+    scan_plugins, scan_projects, scan_temp_dir, scan_vhdx, scan_worktrees, test_single_plugin,
+    toggle_custom_rule_pack, toggle_plugin,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -123,6 +136,7 @@ struct OutcomeDto {
     message: String,
     detail: String,
     recycled: Option<bool>,
+    locking_processes: Vec<LockingProcess>,
 }
 
 impl OutcomeDto {
@@ -136,8 +150,23 @@ impl OutcomeDto {
             message: o.message.clone(),
             detail: o.detail.clone(),
             recycled: o.recycled,
+            locking_processes: o.locking_processes.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FileLockProbeDto {
+    path: String,
+    locking_processes: Vec<LockingProcess>,
+    advice: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PluginTestResultDto {
+    audit: PluginRunAudit,
+    item_count: usize,
+    total_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -401,7 +430,24 @@ async fn scan_workspace(
                 report.things.extend(things);
                 report.issues.extend(issues);
             }
+        } else {
+            let (c_things, c_issues) = scan_custom_rules(&cfg);
+            report.things.extend(c_things);
+            report.issues.extend(c_issues);
         }
+
+        // 执行已启用的 L2 只读插件（plugin-api/v1），并应用内置规则覆写层（overrides.toml）
+        let (p_things, p_issues, _p_audits) = scan_plugins(&cfg);
+        report.things.extend(p_things);
+        report.issues.extend(p_issues);
+
+        apply_overrides(
+            &mut report.things,
+            &mut report.issues,
+            cfg.overrides_path.as_deref(),
+            cfg.now,
+            cfg.min_custom_rule_bytes,
+        );
 
         report.things = filter_excluded_things(report.things, &cfg.exclude_paths);
         report
@@ -619,6 +665,67 @@ fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfoDto {
 }
 
 #[tauri::command]
+async fn check_update_cmd() -> Result<updater::UpdateCheckDto, String> {
+    updater::check_latest_update(env!("CARGO_PKG_VERSION")).await
+}
+
+#[tauri::command]
+async fn download_and_apply_update_cmd(
+    app: AppHandle,
+    version: String,
+    asset_name: String,
+    download_url: String,
+    checksums_url: String,
+    prefer_mirror: bool,
+) -> Result<updater::UpdateApplyDto, String> {
+    let work_dir = std::env::temp_dir().join("dustpan-updater");
+    let app_for_prog = app.clone();
+    let (downloaded_path, verified_sha256) = updater::download_and_verify_package(
+        &version,
+        &asset_name,
+        &download_url,
+        &checksums_url,
+        prefer_mirror,
+        &work_dir,
+        move |ev| {
+            let _ = app_for_prog.emit("update:progress", ev);
+        },
+    )
+    .await?;
+
+    let mode = updater::detect_install_mode();
+    let _ = app.emit(
+        "update:progress",
+        updater::UpdateProgressEvent {
+            stage: "installing".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            pct: 98.0,
+            message: "校验通过，正在调度安装并重启…".to_string(),
+        },
+    );
+
+    let msg = updater::launch_verified_update(&downloaded_path, mode)?;
+    let dto = updater::UpdateApplyDto {
+        ok: true,
+        install_mode: mode.as_str().to_string(),
+        verified_sha256,
+        downloaded_path: downloaded_path.to_string_lossy().to_string(),
+        will_restart: true,
+        message: msg,
+    };
+
+    // 留出 600ms 让前端收到成功回报并渲染状态，随后平滑退出以便外部脚本覆盖更新并重启
+    let app_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        app_exit.exit(0);
+    });
+
+    Ok(dto)
+}
+
+#[tauri::command]
 fn open_recycle_bin() -> Result<(), String> {
     Command::new("explorer.exe")
         .arg("shell:RecycleBinFolder")
@@ -664,6 +771,48 @@ async fn audit_custom_rules_cmd() -> Result<Vec<CustomRuleAudit>, String> {
 }
 
 #[tauri::command]
+async fn list_custom_rule_packs_cmd() -> Result<Vec<CustomRulePack>, String> {
+    tokio::task::spawn_blocking(|| list_custom_rule_packs(&ScanConfig::new(Vec::new())))
+        .await
+        .map_err(|e| format!("规则包列表线程异常：{e}"))
+}
+
+#[tauri::command]
+fn get_custom_rules_dir() -> String {
+    default_custom_rules_dir()
+}
+
+#[tauri::command]
+fn open_custom_rules_dir() -> Result<String, String> {
+    let dir = ensure_rules_dir()?;
+    Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("无法打开 rules.d 目录：{e}"))?;
+    Ok(dir)
+}
+
+#[tauri::command]
+async fn import_custom_rule_pack_cmd(
+    file_name: String,
+    content: String,
+) -> Result<CustomRulePack, String> {
+    tokio::task::spawn_blocking(move || import_custom_rule_pack(&file_name, &content, None))
+        .await
+        .map_err(|e| format!("导入规则包线程异常：{e}"))?
+}
+
+#[tauri::command]
+async fn toggle_custom_rule_pack_cmd(
+    file_name: String,
+    enable: bool,
+) -> Result<CustomRulePack, String> {
+    tokio::task::spawn_blocking(move || toggle_custom_rule_pack(&file_name, enable, None))
+        .await
+        .map_err(|e| format!("切换规则包状态线程异常：{e}"))?
+}
+
+#[tauri::command]
 async fn probe_vhdx_compact_cmd(path: String) -> Result<VhdxCompactProbe, String> {
     tokio::task::spawn_blocking(move || vhdx_compact::probe_vhdx_compact(&path))
         .await
@@ -690,6 +839,276 @@ fn open_custom_rules_file() -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("无法打开外部规则文件：{e}"))?;
     Ok(path)
+}
+
+#[tauri::command]
+async fn scan_heavy_uncovered_cmd(
+    root: String,
+    covered_paths: Vec<String>,
+    exclude_paths: Vec<String>,
+    top_n: Option<usize>,
+    min_mb: Option<u64>,
+) -> Result<HeavyReport, String> {
+    tokio::task::spawn_blocking(move || {
+        let min_bytes = min_mb
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(DEFAULT_HEAVY_MIN_BYTES);
+        scan_heavy_uncovered(
+            &root,
+            &covered_paths,
+            &exclude_paths,
+            2,
+            top_n.unwrap_or(24),
+            min_bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("规则外大户透视线程异常：{e}"))
+}
+
+#[tauri::command]
+async fn draft_rule_pack_from_dir_cmd(
+    dir_path: String,
+    label: Option<String>,
+) -> Result<CustomRulePack, String> {
+    tokio::task::spawn_blocking(move || {
+        let (file_name, content) = draft_rule_pack_toml(&dir_path, label.as_deref())?;
+        import_custom_rule_pack(&file_name, &content, None)
+    })
+    .await
+    .map_err(|e| format!("生成规则草稿线程异常：{e}"))?
+}
+
+#[tauri::command]
+async fn scan_duplicate_files_cmd(
+    roots: Vec<String>,
+    exclude_paths: Vec<String>,
+    min_mb: Option<u64>,
+) -> Result<DuplicateReport, String> {
+    tokio::task::spawn_blocking(move || {
+        let min_bytes = min_mb
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(DEFAULT_DUPLICATE_MIN_BYTES);
+        scan_duplicate_files(&roots, &exclude_paths, min_bytes, 100)
+    })
+    .await
+    .map_err(|e| format!("重复大文件扫描线程异常：{e}"))
+}
+
+#[tauri::command]
+async fn trash_duplicate_paths_cmd(paths: Vec<String>) -> Result<Vec<OutcomeDto>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut out: Vec<OutcomeDto> = Vec::with_capacity(paths.len());
+        let mut safe_paths: Vec<String> = Vec::new();
+        for p in paths {
+            if let Some(v) = safety::check_path(&p) {
+                if !v.ok {
+                    out.push(OutcomeDto {
+                        item_id: p.clone(),
+                        label: p.clone(),
+                        action: "delete".to_string(),
+                        status: Status::Skipped,
+                        freed: 0,
+                        message: v.reason,
+                        detail: String::new(),
+                        recycled: None,
+                        locking_processes: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+            safe_paths.push(p);
+        }
+
+        let sizes: Vec<u64> = safe_paths
+            .iter()
+            .map(|p| agentsweep_fs::file_info(p).map_or(0, |f| f.alloc))
+            .collect();
+        let batch = shell::move_batch_to_trash(&safe_paths);
+        let batch_digest = digest(safe_paths.join("\n").as_bytes());
+        let now = agentsweep_fs::now();
+
+        for (entry, size) in batch.into_iter().zip(sizes) {
+            let label = Path::new(&entry.path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| entry.path.clone());
+            match entry.outcome {
+                Ok(res) => {
+                    let recycled = res == shell::TrashOutcome::Recycled;
+                    let msg = format!("重复副本：{}", res.describe());
+                    let _ = journal::append(&journal::Entry {
+                        ts: now,
+                        action: "delete".to_string(),
+                        item_id: format!("dup-file:{label}"),
+                        label: format!("重复大文件 · {label}"),
+                        status: "done".to_string(),
+                        paths: vec![entry.path.clone()],
+                        argv: Vec::new(),
+                        freed: size,
+                        restore: Some("可在 Windows 回收站还原该副本".to_string()),
+                        plan_digest: batch_digest.clone(),
+                        git_ref: String::new(),
+                        recycled: Some(recycled),
+                        message: msg.clone(),
+                    });
+                    out.push(OutcomeDto {
+                        item_id: entry.path.clone(),
+                        label,
+                        action: "delete".to_string(),
+                        status: Status::Done,
+                        freed: size,
+                        message: msg,
+                        detail: entry.path,
+                        recycled: Some(recycled),
+                        locking_processes: Vec::new(),
+                    });
+                }
+                Err(err) => {
+                    let locks = locker::find_locking_processes(&entry.path);
+                    let advice = locker::format_lock_advice(&locks);
+                    let message = if advice.is_empty() {
+                        err
+                    } else {
+                        format!("{err}；{advice}")
+                    };
+                    out.push(OutcomeDto {
+                        item_id: entry.path.clone(),
+                        label,
+                        action: "delete".to_string(),
+                        status: Status::Failed,
+                        freed: 0,
+                        message,
+                        detail: entry.path,
+                        recycled: None,
+                        locking_processes: locks,
+                    });
+                }
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("清理重复副本线程异常：{e}"))
+}
+
+#[tauri::command]
+async fn inspect_file_locks_cmd(path: String) -> Result<FileLockProbeDto, String> {
+    tokio::task::spawn_blocking(move || {
+        let locking_processes = locker::find_locking_processes(&path);
+        let advice = locker::format_lock_advice(&locking_processes);
+        FileLockProbeDto {
+            path,
+            locking_processes,
+            advice,
+        }
+    })
+    .await
+    .map_err(|e| format!("占锁探测线程异常：{e}"))
+}
+
+#[tauri::command]
+fn get_reclaim_stats_cmd() -> ReclaimStats {
+    journal::summarize_journal()
+}
+
+#[tauri::command]
+async fn get_sentinel_status_cmd() -> Result<SentinelStatus, String> {
+    tokio::task::spawn_blocking(|| sentinel::get_status(None))
+        .await
+        .map_err(|e| format!("读取哨兵状态异常：{e}"))
+}
+
+#[tauri::command]
+async fn configure_sentinel_cmd(config: SentinelConfig) -> Result<SentinelStatus, String> {
+    tokio::task::spawn_blocking(move || sentinel::configure_sentinel(config, None, None))
+        .await
+        .map_err(|e| format!("更新哨兵配置异常：{e}"))?
+}
+
+#[tauri::command]
+async fn run_sentinel_check_cmd(send_toast: bool) -> Result<SentinelCheckResult, String> {
+    tokio::task::spawn_blocking(move || sentinel::run_sentinel_check(None, send_toast, None))
+        .await
+        .map_err(|e| format!("执行水位体检异常：{e}"))?
+}
+
+#[tauri::command]
+fn get_overrides_cmd() -> OverridesSummary {
+    load_overrides_summary(None)
+}
+
+#[tauri::command]
+fn save_overrides_cmd(content: String) -> Result<OverridesSummary, String> {
+    save_overrides_content(None, &content)
+}
+
+#[tauri::command]
+fn open_overrides_file_cmd() -> Result<String, String> {
+    let path = ensure_sample_overrides_file()?;
+    let path_str = path.to_string_lossy().to_string();
+    Command::new("notepad.exe")
+        .arg(&path_str)
+        .spawn()
+        .map_err(|e| format!("无法打开 overrides.toml：{e}"))?;
+    Ok(path_str)
+}
+
+#[tauri::command]
+fn get_plugins_dir_cmd() -> String {
+    default_plugins_dir().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+fn open_plugins_dir_cmd() -> Result<String, String> {
+    let dir = ensure_plugins_dir()?;
+    let dir_str = dir.to_string_lossy().to_string();
+    Command::new("explorer.exe")
+        .arg(&dir_str)
+        .spawn()
+        .map_err(|e| format!("无法打开插件目录：{e}"))?;
+    Ok(dir_str)
+}
+
+#[tauri::command]
+async fn list_plugins_cmd() -> Result<Vec<PluginSummary>, String> {
+    tokio::task::spawn_blocking(|| list_plugins(None))
+        .await
+        .map_err(|e| format!("读取插件列表异常：{e}"))
+}
+
+#[tauri::command]
+async fn toggle_plugin_cmd(plugin_id: String, enabled: bool) -> Result<PluginSummary, String> {
+    tokio::task::spawn_blocking(move || toggle_plugin(None, &plugin_id, enabled))
+        .await
+        .map_err(|e| format!("切换插件状态异常：{e}"))?
+}
+
+#[tauri::command]
+async fn install_plugin_cmd(src_dir: String) -> Result<PluginSummary, String> {
+    tokio::task::spawn_blocking(move || install_plugin_from_dir(&src_dir, None))
+        .await
+        .map_err(|e| format!("导入插件异常：{e}"))?
+}
+
+#[tauri::command]
+async fn test_plugin_cmd(
+    plugin_id: String,
+    roots: Vec<String>,
+) -> Result<PluginTestResultDto, String> {
+    tokio::task::spawn_blocking(move || {
+        let cfg = ScanConfig::new(roots);
+        let (things, audit) = test_single_plugin(&plugin_id, &cfg)?;
+        let item_count = things.len();
+        let total_bytes: u64 = things.iter().map(|t| t.bytes).sum();
+        Ok(PluginTestResultDto {
+            audit,
+            item_count,
+            total_bytes,
+        })
+    })
+    .await
+    .map_err(|e| format!("试跑插件异常：{e}"))?
 }
 
 #[tauri::command]
@@ -772,10 +1191,35 @@ fn main() {
             get_scan_history,
             get_volume_usage,
             audit_custom_rules_cmd,
+            list_custom_rule_packs_cmd,
+            get_custom_rules_dir,
+            open_custom_rules_dir,
+            import_custom_rule_pack_cmd,
+            toggle_custom_rule_pack_cmd,
             probe_vhdx_compact_cmd,
             run_vhdx_compact_cmd,
             get_custom_rules_path,
             open_custom_rules_file,
+            scan_heavy_uncovered_cmd,
+            draft_rule_pack_from_dir_cmd,
+            scan_duplicate_files_cmd,
+            trash_duplicate_paths_cmd,
+            inspect_file_locks_cmd,
+            get_reclaim_stats_cmd,
+            get_sentinel_status_cmd,
+            configure_sentinel_cmd,
+            run_sentinel_check_cmd,
+            get_overrides_cmd,
+            save_overrides_cmd,
+            open_overrides_file_cmd,
+            get_plugins_dir_cmd,
+            open_plugins_dir_cmd,
+            list_plugins_cmd,
+            toggle_plugin_cmd,
+            install_plugin_cmd,
+            test_plugin_cmd,
+            check_update_cmd,
+            download_and_apply_update_cmd,
             open_recycle_bin,
             open_external_url,
         ])

@@ -28,8 +28,12 @@ mod browser;
 mod caches;
 mod combo;
 mod custom_rules;
+mod duplicates;
 mod frames;
+mod heavy;
 mod models;
+mod overrides;
+mod plugins;
 mod tempdir;
 mod vhdx;
 mod worktrees;
@@ -42,11 +46,30 @@ pub use combo::{
     venv_restore_hint,
 };
 pub use custom_rules::{
-    CustomRuleAudit, audit_custom_rules, default_custom_rules_path, ensure_sample_rules_file,
-    scan_custom_rules,
+    CustomRuleAudit, CustomRulePack, audit_custom_rules, default_custom_rules_dir,
+    default_custom_rules_path, ensure_rules_dir, ensure_sample_rules_file, import_custom_rule_pack,
+    list_custom_rule_packs, scan_custom_rules, toggle_custom_rule_pack,
+};
+pub use duplicates::{
+    DEFAULT_DUPLICATE_MIN_BYTES, DuplicateFile, DuplicateGroup, DuplicateReport,
+    scan_duplicate_files,
 };
 pub use frames::scan_frames;
+pub use heavy::{
+    DEFAULT_HEAVY_BUDGET, DEFAULT_HEAVY_MIN_BYTES, HeavyNode, HeavyReport, draft_rule_pack_toml,
+    scan_heavy_uncovered,
+};
 pub use models::scan_models;
+pub use overrides::{
+    CONFIG_VERSION as OVERRIDES_CONFIG_VERSION, OverridesConfig, OverridesSummary, RuleOverride,
+    apply_overrides, default_overrides_path, ensure_sample_overrides_file, load_overrides_summary,
+    parse_overrides_toml, save_overrides_content,
+};
+pub use plugins::{
+    PLUGIN_API_VERSION, PluginManifest, PluginRunAudit, PluginSummary, default_plugins_dir,
+    ensure_plugins_dir, install_plugin_from_dir, list_plugins, scan_plugins, test_single_plugin,
+    toggle_plugin,
+};
 pub use tempdir::{default_temp_dir, scan_temp_dir};
 pub use vhdx::{MIN_VHDX_BYTES, parse_lxss_registry, scan_vhdx};
 pub use worktrees::{Class, classify_branch, scan_worktrees};
@@ -124,8 +147,16 @@ pub struct ScanConfig {
     pub custom_model_dirs: Vec<String>,
     /// 自定义外部规则文件路径（`None` 时读取默认 `%LOCALAPPDATA%\Dustpan\rules.toml`）。
     pub custom_rules_path: Option<String>,
+    /// 模块化规则目录路径（`None` 时读取默认 `%LOCALAPPDATA%\Dustpan\rules.d`）。
+    pub custom_rules_dir: Option<String>,
     /// 外部自定义规则最小列出体积，测试可调小。
     pub min_custom_rule_bytes: u64,
+    /// 内置规则覆写文件路径（`None` 时读取 `%LOCALAPPDATA%\Dustpan\overrides.toml`）。
+    pub overrides_path: Option<String>,
+    /// L2 只读插件根目录（`None` 时读取 `%LOCALAPPDATA%\Dustpan\plugins`）。
+    pub plugins_dir: Option<String>,
+    /// 是否执行已启用的 L2 插件。
+    pub include_plugins: bool,
 }
 
 impl ScanConfig {
@@ -156,7 +187,11 @@ impl ScanConfig {
             exclude_paths: Vec::new(),
             custom_model_dirs: Vec::new(),
             custom_rules_path: None,
+            custom_rules_dir: None,
             min_custom_rule_bytes: custom_rules::MIN_CUSTOM_RULE_BYTES,
+            overrides_path: None,
+            plugins_dir: None,
+            include_plugins: true,
         }
     }
 }
@@ -213,6 +248,9 @@ pub fn scan_projects(cfg: &ScanConfig) -> ProjectScan {
     out
 }
 
+/// 在已命中外层项目根（如 Tauri / Monorepo）后，允许继续下钻发现嵌套子项目（如 `desktop/src-tauri`）的最大相对目录层数。
+const MAX_NESTED_PROJECT_DEPTH: u8 = 3;
+
 fn scan_projects_raw(cfg: &ScanConfig) -> ProjectScan {
     let mut out = ProjectScan::default();
     let by_dir = rules_by_dir();
@@ -222,10 +260,11 @@ fn scan_projects_raw(cfg: &ScanConfig) -> ProjectScan {
         if !wfs::is_dir(root) || wfs::is_excluded(root, &exclude_keys) {
             continue;
         }
-        let mut stack: Vec<String> = vec![root.clone()];
+        // `(目录路径, 相对外层项目根的嵌套深度)`：`None` 表示尚未进入任何项目根
+        let mut stack: Vec<(String, Option<u8>)> = vec![(root.clone(), None)];
         let mut visited: HashSet<String> = HashSet::new();
 
-        while let Some(dir) = stack.pop() {
+        while let Some((dir, depth_in_project)) = stack.pop() {
             if wfs::is_excluded(&dir, &exclude_keys) {
                 continue;
             }
@@ -237,31 +276,40 @@ fn scan_projects_raw(cfg: &ScanConfig) -> ProjectScan {
             let children = wfs::dir_children(&dir);
             let markers = detect_project(&children);
 
-            if markers.is_empty() {
-                // 不是项目：继续往下找，但跳过明显的产物目录
-                for name in &children {
-                    let child = join(&dir, name);
-                    if wfs::is_reparse_point(&child) || wfs::is_excluded(&child, &exclude_keys) {
-                        continue;
-                    }
-                    if !wfs::is_dir(&child) {
-                        continue;
-                    }
-                    // 产物目录里不会再套项目，进去只是白扫
-                    if by_dir.contains_key(name.as_str()) {
-                        continue;
-                    }
-                    if name.starts_with('.') && name != ".git" {
-                        continue;
-                    }
-                    stack.push(child);
+            let child_depth = if markers.is_empty() {
+                depth_in_project.map(|d| d.saturating_add(1))
+            } else {
+                let project = scan_one_project(&dir, &children, &markers, cfg, &by_dir);
+                out.scanned_files += project.artifacts.len() as u64;
+                // 顶层项目即使暂无产物也保留记录（兼容既有契约）；嵌套子项目仅在存在实际产物时收录，避免工作区子 crate 刷屏
+                if depth_in_project.is_none() || !project.artifacts.is_empty() {
+                    out.projects.push(project);
                 }
+                Some(depth_in_project.map_or(1, |d| d.saturating_add(1)))
+            };
+
+            if child_depth.is_some_and(|d| d > MAX_NESTED_PROJECT_DEPTH) {
                 continue;
             }
 
-            let project = scan_one_project(&dir, &children, &markers, cfg, &by_dir);
-            out.scanned_files += project.artifacts.len() as u64;
-            out.projects.push(project);
+            // 继续向下发现独立项目或嵌套子项目（如 Tauri 的 `desktop/src-tauri/target`、Monorepo 子包），
+            // 但跳过产物目录、隐藏目录（含 `.git`）与重解析点，避免无效遍历。
+            for name in &children {
+                if by_dir.contains_key(name.as_str()) {
+                    continue;
+                }
+                if name.starts_with('.') {
+                    continue;
+                }
+                let child = join(&dir, name);
+                if wfs::is_reparse_point(&child) || wfs::is_excluded(&child, &exclude_keys) {
+                    continue;
+                }
+                if !wfs::is_dir(&child) {
+                    continue;
+                }
+                stack.push((child, child_depth));
+            }
         }
     }
 
@@ -538,8 +586,8 @@ pub fn scan(cfg: &ScanConfig) -> Report {
         refine_shared_things(&mut report.things, cfg);
     }
 
-    // 第二批并行：模型 / 渲染帧 / 浏览器 / worktrees / temp / vhdx / agent_home 彼此无依赖
-    let extras = std::thread::scope(|s| {
+    // 第二批并行：模型 / 渲染帧 / 浏览器 / worktrees / temp / vhdx / custom_rules / plugins / agent_home 彼此无依赖
+    let (extras, plugins_opt) = std::thread::scope(|s| {
         let m_h = cfg.include_models.then(|| s.spawn(|| scan_models(cfg)));
         let f_h = cfg.include_frames.then(|| s.spawn(|| scan_frames(cfg)));
         let b_h = cfg.include_browser.then(|| s.spawn(|| scan_browser(cfg)));
@@ -548,23 +596,40 @@ pub fn scan(cfg: &ScanConfig) -> Report {
         let v_h = cfg.include_vhdx.then(|| s.spawn(|| scan_vhdx(cfg)));
         let c_h = s.spawn(|| scan_custom_rules(cfg));
         let a_h = cfg.agent_home.then(|| s.spawn(|| scan_agent_home(cfg)));
+        let p_h = cfg.include_plugins.then(|| s.spawn(|| scan_plugins(cfg)));
 
-        [
-            m_h.and_then(|h| h.join().ok()),
-            f_h.and_then(|h| h.join().ok()),
-            b_h.and_then(|h| h.join().ok()),
-            w_h.and_then(|h| h.join().ok()),
-            t_h.and_then(|h| h.join().ok()),
-            v_h.and_then(|h| h.join().ok()),
-            c_h.join().ok(),
-            a_h.and_then(|h| h.join().ok()),
-        ]
+        (
+            [
+                m_h.and_then(|h| h.join().ok()),
+                f_h.and_then(|h| h.join().ok()),
+                b_h.and_then(|h| h.join().ok()),
+                w_h.and_then(|h| h.join().ok()),
+                t_h.and_then(|h| h.join().ok()),
+                v_h.and_then(|h| h.join().ok()),
+                c_h.join().ok(),
+                a_h.and_then(|h| h.join().ok()),
+            ],
+            p_h.and_then(|h| h.join().ok()),
+        )
     });
 
     for (things, issues) in extras.into_iter().flatten() {
         report.things.extend(things);
         report.issues.extend(issues);
     }
+    if let Some((p_things, p_issues, _audits)) = plugins_opt {
+        report.things.extend(p_things);
+        report.issues.extend(p_issues);
+    }
+
+    // 应用内置规则可覆写层（overrides.toml）
+    apply_overrides(
+        &mut report.things,
+        &mut report.issues,
+        cfg.overrides_path.as_deref(),
+        cfg.now,
+        cfg.min_custom_rule_bytes,
+    );
 
     report.things = filter_excluded_things(report.things, &cfg.exclude_paths);
     report

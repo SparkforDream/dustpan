@@ -1,6 +1,7 @@
 # Rust / Cargo build outputs
 /target/
 /desktop/src-tauri/target/
+/dist-release/
 **/*.rs.bk
 
 # Frontend / Node / Tauri build artifacts

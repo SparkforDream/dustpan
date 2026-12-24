@@ -22,7 +22,9 @@
 pub mod erase;
 pub mod history;
 pub mod journal;
+pub mod locker;
 pub mod safety;
+pub mod sentinel;
 pub mod shell;
 pub mod vhdx_compact;
 
@@ -57,6 +59,9 @@ pub struct Outcome {
     /// 删除动作的确认结果。`None` 表示不是删除动作或预演。
     #[serde(default)]
     pub recycled: Option<bool>,
+    /// 删除遇占锁失败时，由 Win32 Restart Manager 查出的持锁进程列表。
+    #[serde(default)]
+    pub locking_processes: Vec<locker::LockingProcess>,
 }
 
 impl Outcome {
@@ -70,6 +75,7 @@ impl Outcome {
             message,
             detail: String::new(),
             recycled: None,
+            locking_processes: Vec::new(),
         }
     }
 
@@ -83,6 +89,7 @@ impl Outcome {
             message,
             detail: String::new(),
             recycled: None,
+            locking_processes: Vec::new(),
         }
     }
 
@@ -96,12 +103,19 @@ impl Outcome {
             message,
             detail: String::new(),
             recycled: None,
+            locking_processes: Vec::new(),
         }
     }
 
     #[must_use]
     pub fn with_detail(mut self, detail: String) -> Self {
         self.detail = detail;
+        self
+    }
+
+    #[must_use]
+    pub fn with_locks(mut self, locks: Vec<locker::LockingProcess>) -> Self {
+        self.locking_processes = locks;
         self
     }
 }
@@ -648,6 +662,8 @@ fn run_delete(item: &PlanItem, dry_run: bool) -> Outcome {
     let mut permanent = 0usize;
     let mut failed = 0usize;
     let mut first_error: Option<String> = None;
+    let mut detected_locks: Vec<locker::LockingProcess> = Vec::new();
+    let mut seen_lock_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
     let results = shell::move_batch_to_trash(&item.paths);
     for (entry, size) in results.into_iter().zip(sizes) {
@@ -679,6 +695,13 @@ fn run_delete(item: &PlanItem, dry_run: bool) -> Outcome {
             }
             Err(err) => {
                 failed += 1;
+                if detected_locks.len() < 8 {
+                    for proc_info in locker::find_locking_processes(&entry.path) {
+                        if seen_lock_pids.insert(proc_info.pid) {
+                            detected_locks.push(proc_info);
+                        }
+                    }
+                }
                 if first_error.is_none() {
                     first_error = Some(format!("{}: {err}", entry.path));
                 }
@@ -689,10 +712,20 @@ fn run_delete(item: &PlanItem, dry_run: bool) -> Outcome {
         }
     }
 
+    let lock_advice = locker::format_lock_advice(&detected_locks);
+    if !lock_advice.is_empty() {
+        details.push(lock_advice.clone());
+    }
+
     let succeeded = recycled + permanent;
     if succeeded == 0 {
-        let msg = first_error.unwrap_or_else(|| "未能删除任何目标".to_string());
-        return Outcome::failed(item, msg).with_detail(details.join("\n"));
+        let mut msg = first_error.unwrap_or_else(|| "未能删除任何目标".to_string());
+        if !lock_advice.is_empty() {
+            msg.push_str(&format!("；{lock_advice}"));
+        }
+        return Outcome::failed(item, msg)
+            .with_detail(details.join("\n"))
+            .with_locks(detected_locks);
     }
 
     // **汇总行必须跟明细一致。**
@@ -704,10 +737,16 @@ fn run_delete(item: &PlanItem, dry_run: bool) -> Outcome {
         format!("{recycled} 项进了回收站，{permanent} 项被永久删除")
     };
     if failed > 0 {
-        summary.push_str(&format!("；另有 {failed} 项未删除（可能被进程占用）"));
+        if !lock_advice.is_empty() {
+            summary.push_str(&format!("；另有 {failed} 项未删除（{lock_advice}）"));
+        } else {
+            summary.push_str(&format!("；另有 {failed} 项未删除（可能被进程占用）"));
+        }
     }
 
-    let mut out = Outcome::done(item, total, summary).with_detail(details.join("\n"));
+    let mut out = Outcome::done(item, total, summary)
+        .with_detail(details.join("\n"))
+        .with_locks(detected_locks);
     out.recycled = Some(permanent == 0);
     if let Some(r) = &item.restore {
         out.detail.push_str(&format!("\n恢复：{r}"));

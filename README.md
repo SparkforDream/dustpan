@@ -62,8 +62,8 @@ Dustpan 围绕 **只读先行、证据可视、安全分级、二次确认** 四
 
 | 分发包 | 推荐场景 | 说明 |
 | --- | --- | --- |
-| **`Dustpan_0.5.0_x64-setup.exe`** | **一键安装（推荐）** | 中文安装向导（内嵌 GNU AGPL-3.0 协议），安装到当前用户目录，自动创建桌面与开始菜单快捷方式，支持从 Windows 设置标准卸载；启动应用时自动请求管理员权限 |
-| **`Dustpan_0.5.0_x64-portable.zip`** | **绿色便携版** | 解压即用，内置桌面端 `dustpan.exe`（启动自动请求管理员权限）与命令行工具 `agentsweep.exe` |
+| **`Dustpan_v1.0.0_x64-setup.exe`** | **一键安装（推荐）** | 中文安装向导（内嵌 GNU AGPL-3.0 协议），安装到当前用户目录，自动创建桌面与开始菜单快捷方式，支持从 Windows 设置标准卸载；启动应用时自动请求管理员权限 |
+| **`Dustpan_v1.0.0_windows_x64_portable.zip`** | **绿色便携版** | 解压即用，内置桌面端 `dustpan.exe`、命令行/MCP 引擎 `agentsweep.exe` 与官方示例插件 `examples/` |
 | **`SHA256SUMS.txt`** | **完整性校验** | 对应发布文件的 SHA-256 校验值 |
 
 ---
@@ -93,6 +93,8 @@ Dustpan 围绕 **只读先行、证据可视、安全分级、二次确认** 四
 | **Git Worktree 与分支** | 遗留的 Git Worktree 与已合并分支 | 基于 `git merge-tree --write-tree` 识别 squash / rebase 合并；清理含未提交改动的 Worktree 前先写入永久 Git 快照 ref，随时可恢复 |
 | **本地大模型权重** | Ollama、GGUF、Safetensors 等模型权重文件 | 始终归类为「个人文件」，永不预选，仅清晰呈现空间占用 |
 | **浏览器历史清理** | Chrome / Edge 等本地 `History` 数据库 | 永不预选；仅当目标浏览器关闭且文件未锁定时开放白名单表 `DELETE + VACUUM`，密码、书签、银行卡与 `Cookies` 永不自动删除 |
+| **大户透视与重复大文件** | 规则外未知大目录/大文件、跨目录重复权重与归档 | 交互式 TreeMap 钻取、一键生成 `rules.d/*.toml` 草稿；三段式 SHA-256 去重自动跳过云占位符与硬链接，永不预选 |
+| **开放扩展与只读 MCP** | `rules.d/*.toml`、`overrides.toml`、`plugin-api/v1`、`agentsweep mcp` | 物理只读 MCP Server（7 个诊断工具）；L2 Stdio JSON 插件强制只读、默认停用、超时强杀与宿主路径护栏；可选每周只读水位哨兵与中/英双语界面 |
 
 ---
 

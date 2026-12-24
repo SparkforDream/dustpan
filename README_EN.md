@@ -62,8 +62,8 @@ Grab the latest release from **[GitHub Releases](https://github.com/SparkforDrea
 
 | Package | Best For | Notes |
 | --- | --- | --- |
-| **`Dustpan_0.5.0_x64-setup.exe`** | **One-Click Installer (Recommended)** | Per-user NSIS wizard (with embedded GNU AGPL-3.0 license), desktop & Start Menu shortcuts, and standard Windows uninstaller; app auto-requests UAC elevation on launch |
-| **`Dustpan_0.5.0_x64-portable.zip`** | **Portable Bundle** | Unzip and run; includes desktop `dustpan.exe` (auto-elevates via UAC) and CLI `agentsweep.exe` |
+| **`Dustpan_v1.0.0_x64-setup.exe`** | **One-Click Installer (Recommended)** | Per-user NSIS wizard (with embedded GNU AGPL-3.0 license), desktop & Start Menu shortcuts, and standard Windows uninstaller; app auto-requests UAC elevation on launch |
+| **`Dustpan_v1.0.0_windows_x64_portable.zip`** | **Portable Bundle** | Unzip and run; includes desktop `dustpan.exe`, CLI/MCP engine `agentsweep.exe`, and official sample plugins (`examples/`) |
 | **`SHA256SUMS.txt`** | **Verification** | SHA-256 checksums for all release artifacts |
 
 ---
@@ -87,7 +87,9 @@ Grab the latest release from **[GitHub Releases](https://github.com/SparkforDrea
 | --- | --- | --- |
 | **AI Agent Data** | Logs, recovery snapshots, and update backups under `.claude`, `.codex`, `.gemini`, `.dsh` | `sessions`, `attachments`, `vault`, and `credentials` are hard-protected at all depths |
 | **Project Artifacts & Orphan Venvs** | Dormant `node_modules`, `target`, `.venv`, `dist`, and unattached Python `venv`s | Verifies lockfiles and dormancy; orphan venvs are never preselected and include rebuild command hints |
-| **Global Dev Caches & Hardlinks** | `uv`, `pnpm`, `npm`, `pip`, `cargo` caches | Queries real cache locations via native tool commands and prefers lossless `prune`; accounts for same-volume NTFS hardlinks |
+| **Global Dev Caches & Hardlinks** | `uv`, `pnpm`, `npm`, `pip`, `cargo`, `rustup`, `sccache`, `conda`, `gradle`, `go`, `ruff`, `deno` caches | Queries real cache locations via native tool commands and prefers lossless `prune`; accounts for same-volume NTFS hardlinks |
+| **Heavyweights & Duplicate Files** | Uncovered large folders/files and cross-directory duplicate weights/archives | Interactive TreeMap drilldown with one-click `rules.d/*.toml` draft generation; 3-stage exact SHA-256 dedupe skipping cloud placeholders & hardlinks (never preselected) |
+| **Open Plugins, Overrides & Read-Only MCP** | `rules.d/*.toml`, `overrides.toml`, `plugin-api/v1`, `agentsweep mcp` | Compile-time read-only MCP Server (7 tools); discovery-only L2 Stdio JSON plugins (`CREATE_NO_WINDOW`, 5s timeout, host guardrails, never preselected); optional weekly disk sentinel & ZH/EN i18n |
 | **`%TEMP%` 3-Layer Dedup** | Exact duplicate files, old installers, and 30d+ stale temp items | Size -> head/tail 8 KB -> full SHA-256 verification (always keeps newest copy); protects `Diagnostics` and locked files |
 | **Video Render Frames** | Intermediate frame directories from AI video / compositing workflows | Matches adjacent rendered video via `ffprobe` or built-in pure-Rust MP4/MOV/M4V track parser (`stsz`/`stts`) |
 | **Git Worktrees & Merged Branches** | Stale Git worktrees and squash/rebase-merged branches | Uses `git merge-tree --write-tree`; saves a permanent Git snapshot ref before cleaning dirty worktrees |

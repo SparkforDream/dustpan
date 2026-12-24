@@ -192,6 +192,218 @@ pub fn undo_hints(entries: &[Entry]) -> Vec<String> {
     hints
 }
 
+/// 按语义大类统计的历史释放量。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryStat {
+    pub category: String,
+    pub freed_bytes: u64,
+    pub item_count: usize,
+}
+
+/// 按日期（`YYYY-MM-DD`）统计的释放趋势。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyStat {
+    pub date: String,
+    pub freed_bytes: u64,
+    pub item_count: usize,
+}
+
+/// 空间回血里程碑成就。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Milestone {
+    pub id: String,
+    pub threshold_bytes: u64,
+    pub unlocked: bool,
+    pub progress_pct: f64,
+}
+
+/// 基于本地脱敏清理日志聚合的空间回血成就总览。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReclaimStats {
+    pub total_freed_bytes: u64,
+    pub total_runs: usize,
+    pub total_items_cleaned: usize,
+    pub recycled_items: usize,
+    pub first_cleanup_ts: Option<f64>,
+    pub last_cleanup_ts: Option<f64>,
+    pub by_category: Vec<CategoryStat>,
+    pub by_day: Vec<DailyStat>,
+    pub milestones: Vec<Milestone>,
+}
+
+/// 读全部有效日志（从旧到新）并计算空间回血成就总览。
+#[must_use]
+pub fn summarize_journal() -> ReclaimStats {
+    let entries = read_recent(20_000);
+    summarize_entries(&entries)
+}
+
+/// 基于给定日志切片聚合空间回血成就（供测试与无 IO 场景使用）。
+#[must_use]
+pub fn summarize_entries(entries: &[Entry]) -> ReclaimStats {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let mut total_freed: u64 = 0;
+    let mut total_items: usize = 0;
+    let mut recycled_items: usize = 0;
+    let mut runs: HashSet<String> = HashSet::new();
+    let mut first_ts: Option<f64> = None;
+    let mut last_ts: Option<f64> = None;
+    let mut cat_map: HashMap<String, (u64, usize)> = HashMap::new();
+    let mut day_map: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+
+    for e in entries.iter().filter(|e| e.status == "done") {
+        total_freed = total_freed.saturating_add(e.freed);
+        total_items += 1;
+        if e.recycled == Some(true) {
+            recycled_items += 1;
+        }
+        if !e.plan_digest.is_empty() {
+            runs.insert(e.plan_digest.clone());
+        } else {
+            runs.insert(format!("ts-{}", e.ts as u64));
+        }
+        if e.ts > 0.0 {
+            first_ts = Some(first_ts.map_or(e.ts, |prev| prev.min(e.ts)));
+            last_ts = Some(last_ts.map_or(e.ts, |prev| prev.max(e.ts)));
+        }
+
+        let cat = classify_entry_category(e);
+        let c_slot = cat_map.entry(cat.to_string()).or_insert((0, 0));
+        c_slot.0 = c_slot.0.saturating_add(e.freed);
+        c_slot.1 += 1;
+
+        let day = unix_secs_to_ymd(e.ts as i64);
+        let d_slot = day_map.entry(day).or_insert((0, 0));
+        d_slot.0 = d_slot.0.saturating_add(e.freed);
+        d_slot.1 += 1;
+    }
+
+    let mut by_category: Vec<CategoryStat> = cat_map
+        .into_iter()
+        .map(|(category, (freed_bytes, item_count))| CategoryStat {
+            category,
+            freed_bytes,
+            item_count,
+        })
+        .collect();
+    by_category.sort_by_key(|c| std::cmp::Reverse(c.freed_bytes));
+
+    let mut by_day: Vec<DailyStat> = day_map
+        .into_iter()
+        .map(|(date, (freed_bytes, item_count))| DailyStat {
+            date,
+            freed_bytes,
+            item_count,
+        })
+        .collect();
+    if by_day.len() > 30 {
+        let drain_n = by_day.len() - 30;
+        by_day.drain(0..drain_n);
+    }
+
+    const GB: u64 = 1024 * 1024 * 1024;
+    let tiers: &[(&str, u64)] = &[
+        ("spark-1gb", GB),
+        ("hunter-10gb", 10 * GB),
+        ("savior-50gb", 50 * GB),
+        ("master-100gb", 100 * GB),
+    ];
+    let milestones: Vec<Milestone> = tiers
+        .iter()
+        .map(|&(id, threshold_bytes)| {
+            let pct = ((total_freed as f64 / threshold_bytes as f64) * 100.0).min(100.0);
+            Milestone {
+                id: id.to_string(),
+                threshold_bytes,
+                unlocked: total_freed >= threshold_bytes,
+                progress_pct: (pct * 10.0).round() / 10.0,
+            }
+        })
+        .collect();
+
+    ReclaimStats {
+        total_freed_bytes: total_freed,
+        total_runs: runs.len(),
+        total_items_cleaned: total_items,
+        recycled_items,
+        first_cleanup_ts: first_ts,
+        last_cleanup_ts: last_ts,
+        by_category,
+        by_day,
+        milestones,
+    }
+}
+
+fn classify_entry_category(e: &Entry) -> &'static str {
+    let lower_label = e.label.to_ascii_lowercase();
+    let lower_path = e
+        .paths
+        .first()
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if e.action == "erase" {
+        return "browser";
+    }
+    if e.action.starts_with("git-") {
+        return "git";
+    }
+    if lower_label.contains("模型")
+        || lower_label.contains("ollama")
+        || lower_label.contains("model")
+        || lower_path.contains("huggingface")
+        || lower_path.contains("ollama")
+    {
+        return "models";
+    }
+    if lower_label.contains("重复") || lower_label.contains("duplicate") {
+        return "duplicates";
+    }
+    if lower_label.contains("cargo")
+        || lower_label.contains("rust")
+        || lower_label.contains("npm")
+        || lower_label.contains("pnpm")
+        || lower_label.contains("uv")
+        || lower_label.contains("pip")
+        || lower_label.contains("conda")
+        || lower_label.contains("gradle")
+        || lower_label.contains("go ")
+        || lower_label.contains("缓存")
+        || e.action == "command"
+    {
+        return "dev-cache";
+    }
+    if lower_path.contains(".dsh")
+        || lower_path.contains(".codex")
+        || lower_path.contains(".claude")
+        || lower_path.contains(".gemini")
+        || lower_path.contains(".cursor")
+        || lower_path.contains("appdata")
+    {
+        return "agent-ide";
+    }
+    "project-artifacts"
+}
+
+/// Howard Hinnant 算法把 Unix 秒转成 UTC `YYYY-MM-DD`，零第三方日期库依赖。
+fn unix_secs_to_ymd(secs: i64) -> String {
+    if secs <= 0 {
+        return "1970-01-01".to_string();
+    }
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +499,35 @@ mod tests {
     fn read_recent_on_missing_file_returns_empty() {
         // 只要不 panic 就行；这台机器上可能已经有日志
         let _ = read_recent(5);
+    }
+
+    #[test]
+    fn summarize_entries_aggregates_stats_and_milestones() {
+        let mut e1 = sample("a", "done");
+        e1.ts = 1_760_000_000.0;
+        e1.freed = 2 * 1024 * 1024 * 1024;
+        e1.plan_digest = "run-1".to_string();
+        e1.label = "Cargo registry".to_string();
+        e1.recycled = Some(true);
+
+        let mut e2 = sample("b", "done");
+        e2.ts = 1_760_086_400.0;
+        e2.freed = 9 * 1024 * 1024 * 1024;
+        e2.plan_digest = "run-2".to_string();
+        e2.label = "Ollama 模型".to_string();
+        e2.recycled = Some(true);
+
+        let mut e3 = sample("c", "skipped");
+        e3.freed = 999_999_999;
+
+        let stats = summarize_entries(&[e1, e2, e3]);
+        assert_eq!(stats.total_freed_bytes, 11 * 1024 * 1024 * 1024);
+        assert_eq!(stats.total_runs, 2);
+        assert_eq!(stats.total_items_cleaned, 2);
+        assert_eq!(stats.recycled_items, 2);
+        assert_eq!(stats.by_day.len(), 2);
+        assert!(stats.milestones[0].unlocked, "1 GB 成就应解锁");
+        assert!(stats.milestones[1].unlocked, "10 GB 成就应解锁");
+        assert!(!stats.milestones[2].unlocked, "50 GB 成就尚未解锁");
     }
 }

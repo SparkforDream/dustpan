@@ -252,10 +252,17 @@ impl Thing {
     }
 }
 
+fn default_report_schema_version() -> String {
+    Report::SCHEMA_VERSION.to_string()
+}
+
 /// 一次扫描的完整结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub schema: String,
+    /// 面向外部脚本与自动化消费的冻结语义契约版本号。
+    #[serde(default = "default_report_schema_version")]
+    pub schema_version: String,
     pub as_of: String,
     pub roots: Vec<String>,
     #[serde(default)]
@@ -270,11 +277,13 @@ pub struct Report {
 
 impl Report {
     pub const SCHEMA: &'static str = "agentsweep.report.v1";
+    pub const SCHEMA_VERSION: &'static str = "1.0.0";
 
     #[must_use]
     pub fn new(roots: Vec<String>, as_of: String) -> Self {
         Self {
             schema: Self::SCHEMA.to_string(),
+            schema_version: Self::SCHEMA_VERSION.to_string(),
             as_of,
             roots,
             scanned_files: 0,

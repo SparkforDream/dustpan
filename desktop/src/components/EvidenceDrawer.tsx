@@ -6,13 +6,16 @@ import {
   FolderOpen,
   HardDrive,
   Layers,
+  Loader2,
+  Lock,
   ShieldCheck,
   Terminal,
   X,
 } from "lucide-react";
-import { useState } from "react";
-import { openInExplorer } from "../api/engine";
-import type { ReclaimItem, Thing } from "../types";
+import { useEffect, useState } from "react";
+import { inspectFileLocks, openInExplorer } from "../api/engine";
+import { useI18n } from "../i18n";
+import type { FileLockProbe, ReclaimItem, Thing } from "../types";
 import { formatAge, formatBytes, tierMeta } from "../utils/format";
 
 interface EvidenceDrawerProps {
@@ -30,10 +33,29 @@ export function EvidenceDrawer({
   onExcludePath,
   onCompactVhdx,
 }: EvidenceDrawerProps) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
+  const [lockLoading, setLockLoading] = useState(false);
+  const [lockProbe, setLockProbe] = useState<FileLockProbe | null>(null);
+
+  useEffect(() => {
+    setLockProbe(null);
+  }, [item?.id]);
 
   if (!thing || !item) return null;
   const meta = tierMeta(item.tier);
+
+  const handleProbeLocks = async () => {
+    const target = item.path ?? thing.path;
+    if (!target) return;
+    setLockLoading(true);
+    try {
+      const res = await inspectFileLocks(target);
+      setLockProbe(res);
+    } finally {
+      setLockLoading(false);
+    }
+  };
 
   const handleCopy = async (text: string) => {
     try {
@@ -187,15 +209,50 @@ export function EvidenceDrawer({
                 <span className="mono text-[11px] text-[var(--text-secondary)] break-all">
                   {item.path}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => openInExplorer(item.path!)}
-                  className="glass-pill px-2 py-1 rounded-lg text-[11px] shrink-0 flex items-center gap-1 text-[var(--text-primary)] cursor-pointer"
-                  title="在 Windows 资源管理器中定位"
-                >
-                  <FolderOpen className="w-3 h-3" />
-                  <span>定位</span>
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={lockLoading}
+                    onClick={() => void handleProbeLocks()}
+                    className="glass-pill px-2 py-1 rounded-lg text-[11px] flex items-center gap-1 text-[var(--accent-amber)] cursor-pointer disabled:opacity-50"
+                    title={t("locks.probe_btn")}
+                  >
+                    {lockLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Lock className="w-3 h-3" />}
+                    <span>{lockLoading ? t("locks.probing") : t("locks.probe_btn")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openInExplorer(item.path!)}
+                    className="glass-pill px-2 py-1 rounded-lg text-[11px] flex items-center gap-1 text-[var(--text-primary)] cursor-pointer"
+                    title="在 Windows 资源管理器中定位"
+                  >
+                    <FolderOpen className="w-3 h-3" />
+                    <span>{t("action.open_explorer")}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {lockProbe && (
+              <div className="rounded-lg p-2.5 bg-[var(--glass-surface)] border border-[var(--glass-border-subtle)] space-y-1">
+                <div className="text-[11px] font-semibold text-[var(--text-secondary)] flex items-center gap-1">
+                  <Lock className="w-3 h-3 text-[var(--accent-amber)]" />
+                  <span>{t("locks.title")}</span>
+                </div>
+                {lockProbe.locking_processes.length === 0 ? (
+                  <div className="text-[11px] text-[var(--accent-green)]">{t("locks.none")}</div>
+                ) : (
+                  <div className="space-y-1">
+                    {lockProbe.locking_processes.map((p) => (
+                      <div key={p.pid} className="text-[11px] mono text-[var(--accent-amber)]">
+                        • {p.name} (PID {p.pid} · {p.app_type})
+                      </div>
+                    ))}
+                    {lockProbe.advice && (
+                      <div className="text-[11px] text-[var(--text-muted)]">{lockProbe.advice}</div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

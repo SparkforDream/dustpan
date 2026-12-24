@@ -33,14 +33,43 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 /// 需要精确占用时才问 `GetCompressedFileSizeW` 的属性位。
+const ATTR_READONLY: u32 = 0x0000_0001;
 const ATTR_SPARSE: u32 = 0x0000_0200;
-const ATTR_COMPRESSED: u32 = 0x0000_0800;
-const ATTR_OFFLINE: u32 = 0x0001_0000;
-const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const ATTR_REPARSE_POINT: u32 = 0x0000_0400;
+const ATTR_COMPRESSED: u32 = 0x0000_0800;
+/// Windows 标准 `FILE_ATTRIBUTE_OFFLINE`（原 0x10000 为 VIRTUAL，已修正）。
+const ATTR_OFFLINE: u32 = 0x0000_1000;
+const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
+const ATTR_UNPINNED: u32 = 0x0010_0000;
+const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
-const NEEDS_EXACT: u32 =
-    ATTR_SPARSE | ATTR_COMPRESSED | ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS;
+const CLOUD_PLACEHOLDER_MASK: u32 =
+    ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS;
+
+const NEEDS_EXACT: u32 = ATTR_SPARSE | ATTR_COMPRESSED | CLOUD_PLACEHOLDER_MASK;
+
+/// 判定给定 Windows 文件属性位是否代表云占位文件（OneDrive / iCloud Files On-Demand）。
+///
+/// 对这类文件**严禁打开读取内容**，否则 Windows 云过滤驱动会自动从云端回拉下载。
+#[must_use]
+pub const fn is_cloud_placeholder_attrs(attrs: u32) -> bool {
+    (attrs & CLOUD_PLACEHOLDER_MASK) != 0
+        || ((attrs & ATTR_UNPINNED) != 0 && (attrs & ATTR_OFFLINE) != 0)
+}
+
+/// 通过 `symlink_metadata` 只读检查路径是否为云占位文件（不打开文件内容句柄）。
+#[must_use]
+pub fn is_cloud_placeholder(path: &str) -> bool {
+    std::fs::symlink_metadata(long_path(path))
+        .is_ok_and(|m| is_cloud_placeholder_attrs(m.file_attributes()))
+}
+
+/// 检查路径是否带 Windows 只读属性。
+#[must_use]
+pub fn is_readonly(path: &str) -> bool {
+    std::fs::symlink_metadata(long_path(path))
+        .is_ok_and(|m| (m.file_attributes() & ATTR_READONLY) != 0)
+}
 
 /// 把路径转成 `\\?\` 长路径形式。
 ///
@@ -270,6 +299,10 @@ fn alloc_size(path: &str, meta: &std::fs::Metadata, cluster: u64) -> u64 {
         // SAFETY: wide 以 NUL 结尾，high 指向栈上有效 u32。
         let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
         let exact = (u64::from(high) << 32) | u64::from(low);
+        if is_cloud_placeholder_attrs(attrs) {
+            // 纯云端占位文件的本地物理占用为 0；绝不退回逻辑大小虚报，更不打开文件
+            return if exact == u32::MAX as u64 { 0 } else { exact };
+        }
         if exact != u32::MAX as u64 && exact > 0 {
             return exact;
         }
@@ -608,7 +641,12 @@ fn scan_dir_entries(
             if opts.collect_files {
                 let full = entry.path().to_string_lossy().to_string();
                 let shown = short_path(&full);
-                let (volume, index, links) = handle_info(&shown).unwrap_or((0, 0, 1));
+                // 云占位文件严禁打开句柄（防触发 OneDrive / iCloud 云端回拉下载）
+                let (volume, index, links) = if is_cloud_placeholder_attrs(meta.file_attributes()) {
+                    (0, 0, 1)
+                } else {
+                    handle_info(&shown).unwrap_or((0, 0, 1))
+                };
                 out.push(FileInfo {
                     path: shown,
                     volume,

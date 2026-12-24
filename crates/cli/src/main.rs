@@ -1,24 +1,94 @@
 //! 命令行入口。
 //!
-//! 四个子命令：`scan`（默认）、`plan`、`apply`、`journal`。
+//! 子命令与模式：`scan`（默认）、`plan`、`apply`、`journal`、`audit-rules`、`mcp`（只读 MCP Server）。
 //!
 //! 故意不引入 clap：参数只有一个位置参数加十来个开关，
-//! 手写解析 60 行，比多一个依赖划算，也便于控制错误文案。
+//! 手写解析轻量可控，也便于冻结退出码与错误文案。
+
+mod mcp;
 
 use std::process::ExitCode;
 
 use agentsweep_core::{Report, human};
 use agentsweep_exec::{RunOptions, Status, execute};
 use agentsweep_plan::{Plan, build_plan, load, save, verify};
-use agentsweep_scan::{ScanConfig, scan};
+use agentsweep_scan::{
+    DEFAULT_DUPLICATE_MIN_BYTES, DEFAULT_HEAVY_MIN_BYTES, ScanConfig, list_custom_rule_packs,
+    list_plugins, load_overrides_summary, scan, scan_duplicate_files, scan_heavy_uncovered,
+    test_single_plugin, toggle_plugin,
+};
+
+/// 冻结的 CLI 退出码语义（自 v0.6.0 起向后兼容）。
+pub const EXIT_OK: u8 = 0;
+pub const EXIT_RUNTIME_ERROR: u8 = 1;
+pub const EXIT_USAGE_OR_DIGEST_ERROR: u8 = 2;
+pub const EXIT_PARTIAL_FAILURE: u8 = 3;
+
+struct CliError {
+    code: u8,
+    message: String,
+}
+
+impl CliError {
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_USAGE_OR_DIGEST_ERROR,
+            message: msg.into(),
+        }
+    }
+
+    fn runtime(msg: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_RUNTIME_ERROR,
+            message: msg.into(),
+        }
+    }
+
+    fn partial(msg: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_PARTIAL_FAILURE,
+            message: msg.into(),
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("{msg}");
-            ExitCode::from(2)
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "--version" | "-V" => {
+                println!("agentsweep {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::from(EXIT_OK);
+            }
+            "mcp" => {
+                return match mcp::serve_stdio() {
+                    Ok(()) => ExitCode::from(EXIT_OK),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        ExitCode::from(EXIT_RUNTIME_ERROR)
+                    }
+                };
+            }
+            "heavy" => return finish_cli(cmd_heavy(&args[1..])),
+            "dupes" => return finish_cli(cmd_dupes(&args[1..])),
+            "locks" => return finish_cli(cmd_locks(&args[1..])),
+            "sentinel" => return finish_cli(cmd_sentinel(&args[1..])),
+            "plugins" => return finish_cli(cmd_plugins(&args[1..])),
+            _ => {}
+        }
+    }
+
+    finish_cli(run(&args))
+}
+
+fn finish_cli(res: Result<(), CliError>) -> ExitCode {
+    match res {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(err) => {
+            if !err.message.is_empty() {
+                eprintln!("{}", err.message);
+            }
+            ExitCode::from(err.code)
         }
     }
 }
@@ -47,6 +117,12 @@ struct Opts {
     exclude_paths: Vec<String>,
     custom_model_dirs: Vec<String>,
     custom_rules_path: Option<String>,
+    custom_rules_dir: Option<String>,
+    audit_rules: bool,
+    overrides_path: Option<String>,
+    audit_overrides: bool,
+    plugins_dir: Option<String>,
+    no_plugins: bool,
 }
 
 impl Default for Opts {
@@ -75,6 +151,12 @@ impl Default for Opts {
             exclude_paths: Vec::new(),
             custom_model_dirs: Vec::new(),
             custom_rules_path: None,
+            custom_rules_dir: None,
+            audit_rules: false,
+            overrides_path: None,
+            audit_overrides: false,
+            plugins_dir: None,
+            no_plugins: false,
         }
     }
 }
@@ -105,6 +187,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.vhdx = true;
             }
             "--agent-home" => o.agent_home = true,
+            "--audit-rules" => o.audit_rules = true,
+            "--audit-overrides" => o.audit_overrides = true,
+            "--no-plugins" => o.no_plugins = true,
             "-h" | "--help" => return Err(help_text()),
             "--out"
             | "--plan"
@@ -115,7 +200,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             | "--max-age"
             | "--exclude"
             | "--model-dir"
-            | "--custom-rules" => {
+            | "--custom-rules"
+            | "--rules-dir"
+            | "--overrides"
+            | "--plugins-dir" => {
                 let v = args
                     .get(i + 1)
                     .ok_or_else(|| format!("{a} 需要一个值"))?
@@ -130,6 +218,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     "--exclude" => o.exclude_paths.push(v),
                     "--model-dir" => o.custom_model_dirs.push(v),
                     "--custom-rules" => o.custom_rules_path = Some(v),
+                    "--rules-dir" => o.custom_rules_dir = Some(v),
+                    "--overrides" => o.overrides_path = Some(v),
+                    "--plugins-dir" => o.plugins_dir = Some(v),
                     "--max-age" => {
                         o.max_age = v.parse().map_err(|_| format!("--max-age 要数字：{v}"))?
                     }
@@ -165,9 +256,15 @@ fn help_text() -> String {
      \n\
      用法：\n\
        agentsweep [扫描根] [选项]\n\
+       agentsweep mcp                                  启动只读 MCP Server（stdio JSON-RPC）\n\
+       agentsweep heavy <目录> [--top N] [--min-mb M]  规则外大户透视（只读）\n\
+       agentsweep dupes <目录...> [--min-mb 32]        跨目录重复大文件三段式去重（只读）\n\
+       agentsweep locks <路径> [--json]                Win32 Restart Manager 占锁进程定位\n\
+       agentsweep sentinel <status|check|enable|disable>  可选磁盘水位哨兵（只读提醒）\n\
+       agentsweep plugins <list|enable|disable|test>   L2 只读插件管理（plugin-api/v1）\n\
      \n\
      扫描选项（默认只扫项目产物）：\n\
-       --caches       纳入全局开发缓存（~/.cargo、pnpm store…）\n\
+       --caches       纳入全局开发缓存（Cargo / Rustup / sccache / pnpm / uv / Conda…）\n\
        --models       纳入本地模型（Ollama / HuggingFace…）\n\
        --frames       识别渲染帧序列（成片已存在的可回收）\n\
        --browser      浏览器痕迹（隐私用途，永不预选）\n\
@@ -175,13 +272,19 @@ fn help_text() -> String {
        --temp         纳入系统 Temp 目录残留（重复产物/安装包/超期目录）\n\
        --vhdx         体检 WSL2 / Docker Desktop 虚拟磁盘（仅指引）\n\
        --all          一次开启除 agent-home 外的全部扫描维度\n\
-       --exclude <路径>   加入排除目录白名单（可多次传入）\n\
-       --model-dir <路径> 追加自定义本地模型目录（可多次传入）\n\
+       --exclude <路径>      加入排除目录白名单（可多次传入）\n\
+       --model-dir <路径>    追加自定义本地模型目录（可多次传入）\n\
        --custom-rules <文件> 指定自定义外部规则 rules.toml 路径\n\
+       --rules-dir <目录>    指定模块化规则目录 rules.d 路径\n\
+       --overrides <文件>    指定内置规则覆写文件 overrides.toml 路径\n\
+       --plugins-dir <目录>  指定 L2 只读插件目录路径\n\
+       --no-plugins          本次扫描不运行已启用的 L2 插件\n\
+       --audit-rules         校验并展示 rules.toml 与 rules.d/*.toml 状态\n\
+       --audit-overrides     校验并展示 overrides.toml 覆写配置状态\n\
        --agent-home   只扫 agent 与 AI IDE 数据目录\n\
      \n\
-     输出：\n\
-       --json         输出 JSON\n\
+     输出（冻结契约 schema=agentsweep.report.v1 / schema_version=1.0.0）：\n\
+       --json         输出稳定 JSON\n\
        --out <路径>   把 JSON 写到文件\n\
      \n\
      计划与执行：\n\
@@ -195,21 +298,81 @@ fn help_text() -> String {
        --yes            真的执行\n\
        --journal [N]    查看最近 N 条执行记录\n\
      \n\
-     退出码：0 正常；2 参数错误或缺摘要"
+     退出码：0 正常；1 运行或 I/O 失败；2 参数错误或摘要不符；3 执行部分项失败"
         .to_string()
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    let o = parse(args)?;
+fn run(args: &[String]) -> Result<(), CliError> {
+    let o = parse(args).map_err(CliError::usage)?;
 
     if o.show_digest {
         let path = o
             .plan_path
             .clone()
             .or_else(|| o.apply_path.clone())
-            .ok_or("--show-digest 需要 --plan 或 --apply 指定计划文件")?;
-        let (_plan, digest) = load(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+            .ok_or_else(|| CliError::usage("--show-digest 需要 --plan 或 --apply 指定计划文件"))?;
+        let (_plan, digest) =
+            load(std::path::Path::new(&path)).map_err(|e| CliError::runtime(e.to_string()))?;
         println!("{digest}");
+        return Ok(());
+    }
+
+    if o.audit_rules {
+        let mut cfg = ScanConfig::new(Vec::new());
+        cfg.custom_rules_path = o.custom_rules_path.clone();
+        cfg.custom_rules_dir = o.custom_rules_dir.clone();
+        let packs = list_custom_rule_packs(&cfg);
+        if o.as_json {
+            let payload = serde_json::json!({
+                "schema": "agentsweep.rules_audit.v1",
+                "schema_version": Report::SCHEMA_VERSION,
+                "packs": packs,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
+            );
+        } else if packs.is_empty() {
+            println!("未检测到任何外部规则文件（rules.toml 或 rules.d/*.toml）。");
+        } else {
+            for p in &packs {
+                let state = if p.enabled { "启用" } else { "停用" };
+                println!(
+                    "  [{}] {} — {} 条规则（就绪 {} / 拦截 {}），命中 {}",
+                    state,
+                    p.file_name,
+                    p.rule_count,
+                    p.ready_count,
+                    p.blocked_count,
+                    human(p.total_bytes)
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if o.audit_overrides {
+        let summary = load_overrides_summary(o.overrides_path.as_deref());
+        if o.as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary)
+                    .map_err(|e| CliError::runtime(e.to_string()))?
+            );
+        } else if !summary.exists {
+            println!("未检测到 overrides.toml（默认路径：{}）", summary.path);
+        } else {
+            println!(
+                "overrides.toml（{}）：禁用 {} 条规则，覆写 {} 条规则",
+                summary.config_version,
+                summary.disabled_rules.len(),
+                summary.rule_overrides.len()
+            );
+            for w in &summary.warnings {
+                println!("  [警告] {w}");
+            }
+        }
         return Ok(());
     }
 
@@ -234,14 +397,19 @@ fn run(args: &[String]) -> Result<(), String> {
     cfg.exclude_paths = o.exclude_paths.clone();
     cfg.custom_model_dirs = o.custom_model_dirs.clone();
     cfg.custom_rules_path = o.custom_rules_path.clone();
+    cfg.custom_rules_dir = o.custom_rules_dir.clone();
+    cfg.overrides_path = o.overrides_path.clone();
+    cfg.plugins_dir = o.plugins_dir.clone();
+    cfg.include_plugins = !o.no_plugins;
 
     let started = std::time::Instant::now();
     let report = scan(&cfg);
     let diff = agentsweep_exec::history::record_and_diff(&report);
 
     if let Some(path) = &o.out {
-        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| format!("写 {path} 失败：{e}"))?;
+        let text =
+            serde_json::to_string_pretty(&report).map_err(|e| CliError::runtime(e.to_string()))?;
+        std::fs::write(path, text).map_err(|e| CliError::runtime(format!("写 {path} 失败：{e}")))?;
         println!("报告已写入 {path}");
         return Ok(());
     }
@@ -249,7 +417,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if o.as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&report).map_err(|e| CliError::runtime(e.to_string()))?
         );
         return Ok(());
     }
@@ -261,13 +429,347 @@ fn run(args: &[String]) -> Result<(), String> {
             Some(o.select.as_slice())
         };
         let plan = build_plan(&report, selected, "");
-        let digest = save(&plan, std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+        let digest = save(&plan, std::path::Path::new(&path))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
         print_plan_summary(&plan, &path, &digest);
         return Ok(());
     }
 
     print_report(&report, &diff, started.elapsed().as_secs_f64());
     Ok(())
+}
+
+fn cmd_heavy(args: &[String]) -> Result<(), CliError> {
+    let mut root: Option<String> = None;
+    let mut top_n: usize = 20;
+    let mut min_mb: u64 = DEFAULT_HEAVY_MIN_BYTES / (1024 * 1024);
+    let mut as_json = false;
+    let mut excludes: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--top" => {
+                let v = args.get(i + 1).ok_or_else(|| CliError::usage("--top 需要数字"))?;
+                top_n = v.parse().map_err(|_| CliError::usage(format!("--top 无效：{v}")))?;
+                i += 1;
+            }
+            "--min-mb" => {
+                let v = args.get(i + 1).ok_or_else(|| CliError::usage("--min-mb 需要数字"))?;
+                min_mb = v.parse().map_err(|_| CliError::usage(format!("--min-mb 无效：{v}")))?;
+                i += 1;
+            }
+            "--exclude" => {
+                let v = args.get(i + 1).ok_or_else(|| CliError::usage("--exclude 需要路径"))?;
+                excludes.push(v.clone());
+                i += 1;
+            }
+            other if !other.starts_with('-') => root = Some(other.to_string()),
+            other => return Err(CliError::usage(format!("heavy 未知参数：{other}"))),
+        }
+        i += 1;
+    }
+    let dir = root.unwrap_or_else(|| ".".to_string());
+    let report = scan_heavy_uncovered(
+        &dir,
+        &[],
+        &excludes,
+        2,
+        top_n,
+        min_mb.saturating_mul(1024 * 1024),
+    );
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| CliError::runtime(e.to_string()))?
+        );
+    } else {
+        println!("规则外大户透视 · {}（总计 {}）", report.root, human(report.total_bytes));
+        for d in &report.top_dirs {
+            println!("  [目录] {:>9} ({:>4.1}%)  {}", human(d.bytes), d.share_pct, d.path);
+        }
+        for f in &report.top_files {
+            println!("  [文件] {:>9} ({:>4.1}%)  {}", human(f.bytes), f.share_pct, f.path);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_dupes(args: &[String]) -> Result<(), CliError> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut min_mb: u64 = DEFAULT_DUPLICATE_MIN_BYTES / (1024 * 1024);
+    let mut as_json = false;
+    let mut excludes: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--min-mb" => {
+                let v = args.get(i + 1).ok_or_else(|| CliError::usage("--min-mb 需要数字"))?;
+                min_mb = v.parse().map_err(|_| CliError::usage(format!("--min-mb 无效：{v}")))?;
+                i += 1;
+            }
+            "--exclude" => {
+                let v = args.get(i + 1).ok_or_else(|| CliError::usage("--exclude 需要路径"))?;
+                excludes.push(v.clone());
+                i += 1;
+            }
+            other if !other.starts_with('-') => roots.push(other.to_string()),
+            other => return Err(CliError::usage(format!("dupes 未知参数：{other}"))),
+        }
+        i += 1;
+    }
+    if roots.is_empty() {
+        roots.push(".".to_string());
+    }
+    let report = scan_duplicate_files(&roots, &excludes, min_mb.saturating_mul(1024 * 1024), 100);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| CliError::runtime(e.to_string()))?
+        );
+    } else {
+        println!(
+            "跨目录重复大文件（>= {} MB）：发现 {} 组，潜在冗余 {}",
+            min_mb,
+            report.groups.len(),
+            human(report.total_wasted_bytes)
+        );
+        for g in &report.groups {
+            println!(
+                "  [{}] 单份 {} · {} 副本 · 冗余 {}",
+                g.id,
+                human(g.size_bytes),
+                g.files.len(),
+                human(g.wasted_bytes)
+            );
+            for f in &g.files {
+                let tag = if f.is_recommended_keep { "推荐保留" } else { "冗余副本" };
+                println!("    - ({tag}) {}", f.path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_locks(args: &[String]) -> Result<(), CliError> {
+    let mut target: Option<String> = None;
+    let mut as_json = false;
+    for a in args {
+        if a == "--json" {
+            as_json = true;
+        } else if !a.starts_with('-') {
+            target = Some(a.clone());
+        } else {
+            return Err(CliError::usage(format!("locks 未知参数：{a}")));
+        }
+    }
+    let path = target.ok_or_else(|| CliError::usage("用法：agentsweep locks <文件或目录路径> [--json]"))?;
+    let procs = agentsweep_exec::locker::find_locking_processes(&path);
+    let advice = agentsweep_exec::locker::format_lock_advice(&procs);
+    if as_json {
+        let payload = serde_json::json!({
+            "path": path,
+            "locking_processes": procs,
+            "advice": advice,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| CliError::runtime(e.to_string()))?
+        );
+    } else if procs.is_empty() {
+        println!("未检测到占用 `{path}` 的进程。");
+    } else {
+        println!("{advice}");
+    }
+    Ok(())
+}
+
+fn cmd_sentinel(args: &[String]) -> Result<(), CliError> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let mut min_free_gb: Option<f64> = None;
+    let mut weekly_growth_gb: Option<f64> = None;
+    let mut notify = false;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--notify" => notify = true,
+            "--json" => as_json = true,
+            "--min-free-gb" => {
+                let v = args.get(i + 1).ok_or_else(|| CliError::usage("--min-free-gb 需要数字"))?;
+                min_free_gb = Some(v.parse().map_err(|_| CliError::usage(format!("无效数字：{v}")))?);
+                i += 1;
+            }
+            "--weekly-growth-gb" => {
+                let v = args.get(i + 1).ok_or_else(|| CliError::usage("--weekly-growth-gb 需要数字"))?;
+                weekly_growth_gb = Some(v.parse().map_err(|_| CliError::usage(format!("无效数字：{v}")))?);
+                i += 1;
+            }
+            other => return Err(CliError::usage(format!("sentinel 未知参数：{other}"))),
+        }
+        i += 1;
+    }
+
+    match sub {
+        "status" => {
+            let status = agentsweep_exec::sentinel::get_status(None);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).map_err(|e| CliError::runtime(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "磁盘水位哨兵：{}（计划任务已注册：{}，低余量阈值 {:.1} GB，周增长阈值 {:.1} GB）",
+                    if status.config.enabled { "已启用" } else { "已关闭" },
+                    status.task_registered,
+                    status.config.min_free_gb,
+                    status.config.weekly_growth_gb
+                );
+            }
+            Ok(())
+        }
+        "check" => {
+            let mut cfg = agentsweep_exec::sentinel::load_state(None).config;
+            if let Some(v) = min_free_gb {
+                cfg.min_free_gb = v;
+            }
+            if let Some(v) = weekly_growth_gb {
+                cfg.weekly_growth_gb = v;
+            }
+            let res = agentsweep_exec::sentinel::run_sentinel_check(Some(&cfg), notify, None)
+                .map_err(CliError::runtime)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| CliError::runtime(e.to_string()))?
+                );
+            } else if res.alerts.is_empty() {
+                println!("所有固定卷水位正常（共体检 {} 卷）。", res.snapshots.len());
+            } else {
+                for a in &res.alerts {
+                    println!("  [提醒] {}", a.detail);
+                }
+            }
+            Ok(())
+        }
+        "enable" | "disable" => {
+            let mut cfg = agentsweep_exec::sentinel::load_state(None).config;
+            cfg.enabled = sub == "enable";
+            if let Some(v) = min_free_gb {
+                cfg.min_free_gb = v;
+            }
+            if let Some(v) = weekly_growth_gb {
+                cfg.weekly_growth_gb = v;
+            }
+            let status = agentsweep_exec::sentinel::configure_sentinel(cfg, None, None)
+                .map_err(CliError::runtime)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).map_err(|e| CliError::runtime(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "磁盘水位哨兵已{}（计划任务状态：{}）",
+                    if status.config.enabled { "启用" } else { "关闭" },
+                    status.task_registered
+                );
+            }
+            Ok(())
+        }
+        other => Err(CliError::usage(format!(
+            "sentinel 子命令无效：{other}（支持 status|check|enable|disable）"
+        ))),
+    }
+}
+
+fn cmd_plugins(args: &[String]) -> Result<(), CliError> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let mut plugins_dir: Option<String> = None;
+    let mut target_id: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--plugins-dir" => {
+                let v = args.get(i + 1).ok_or_else(|| CliError::usage("--plugins-dir 需要路径"))?;
+                plugins_dir = Some(v.clone());
+                i += 1;
+            }
+            other if !other.starts_with('-') => target_id = Some(other.to_string()),
+            other => return Err(CliError::usage(format!("plugins 未知参数：{other}"))),
+        }
+        i += 1;
+    }
+
+    match sub {
+        "list" => {
+            let list = list_plugins(plugins_dir.as_deref());
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list).map_err(|e| CliError::runtime(e.to_string()))?
+                );
+            } else if list.is_empty() {
+                println!("未安装任何 L2 插件（plugin-api/v1）。");
+            } else {
+                for p in &list {
+                    println!(
+                        "  [{}] {} ({}) v{} — {}",
+                        if p.enabled { "启用" } else { "停用" },
+                        p.id,
+                        p.api_version,
+                        p.version,
+                        p.name
+                    );
+                }
+            }
+            Ok(())
+        }
+        "enable" | "disable" => {
+            let id = target_id.ok_or_else(|| CliError::usage("请提供插件 id"))?;
+            let updated = toggle_plugin(plugins_dir.as_deref(), &id, sub == "enable")
+                .map_err(CliError::runtime)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&updated).map_err(|e| CliError::runtime(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "插件 `{}` 已{}",
+                    updated.id,
+                    if updated.enabled { "启用" } else { "停用" }
+                );
+            }
+            Ok(())
+        }
+        "test" => {
+            let id = target_id.ok_or_else(|| CliError::usage("请提供插件 id"))?;
+            let mut cfg = ScanConfig::new(vec![".".to_string()]);
+            cfg.plugins_dir = plugins_dir;
+            let (things, audit) = test_single_plugin(&id, &cfg).map_err(CliError::runtime)?;
+            if as_json {
+                let payload = serde_json::json!({ "audit": audit, "things": things });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| CliError::runtime(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "试跑插件 `{}` [{}]（{} ms）：{}",
+                    audit.id, audit.status, audit.elapsed_ms, audit.detail
+                );
+            }
+            Ok(())
+        }
+        other => Err(CliError::usage(format!(
+            "plugins 子命令无效：{other}（支持 list|enable|disable|test）"
+        ))),
+    }
 }
 
 fn print_report(report: &Report, diff: &agentsweep_exec::history::ScanDiff, secs: f64) {
@@ -401,8 +903,9 @@ fn print_plan_summary(plan: &Plan, path: &str, digest: &str) {
     println!("    先不加 --yes 看预演，确认后加 --yes 才真正执行");
 }
 
-fn do_apply(o: &Opts, path: &str) -> Result<(), String> {
-    let (plan, actual) = load(std::path::Path::new(path)).map_err(|e| e.to_string())?;
+fn do_apply(o: &Opts, path: &str) -> Result<(), CliError> {
+    let (plan, actual) =
+        load(std::path::Path::new(path)).map_err(|e| CliError::runtime(e.to_string()))?;
 
     // 不提供 --digest 时，用文件自身的摘要（方便本地试用），
     // 但会在输出里明说这一点——这削弱了"用户确认过"的语义。
@@ -412,13 +915,9 @@ fn do_apply(o: &Opts, path: &str) -> Result<(), String> {
     };
 
     if !verify(&expected, &actual) {
-        return Err(format!(
+        return Err(CliError::usage(format!(
             "计划摘要不符（期望 {expected}，实际 {actual}），拒绝执行"
-        ));
-    }
-
-    if !o.yes || o.digest.is_none() {
-        // 预演路径
+        )));
     }
 
     let opts = RunOptions {
@@ -437,7 +936,7 @@ fn do_apply(o: &Opts, path: &str) -> Result<(), String> {
     let run = execute(&plan, &opts);
     println!();
     if let Some(reason) = &run.batch_rejected {
-        return Err(format!("整批拒绝：{reason}"));
+        return Err(CliError::runtime(format!("整批拒绝：{reason}")));
     }
     if self_blessed {
         println!("  注意：没有提供 --digest，摘要取自文件本身。");
@@ -480,6 +979,12 @@ fn do_apply(o: &Opts, path: &str) -> Result<(), String> {
         println!("  这是预演，磁盘没有任何改动。确认无误后加 --yes。");
     } else {
         println!("  已执行。用 --journal 查看记录与撤销线索。");
+        let failed = run.count(Status::Failed);
+        if failed > 0 {
+            return Err(CliError::partial(format!(
+                "执行完成但有 {failed} 项失败（退出码 {EXIT_PARTIAL_FAILURE}）"
+            )));
+        }
     }
     Ok(())
 }
@@ -625,5 +1130,29 @@ mod tests {
     fn parse_max_age_requires_number() {
         assert!(parse(&["--max-age".into(), "abc".into()]).is_err());
         assert!((parse(&["--max-age".into(), "12".into()]).unwrap().max_age - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn report_json_contract_exposes_frozen_schema_version() {
+        let report = Report::new(vec!["D:\\demo".into()], "@1".into());
+        let v: serde_json::Value = serde_json::to_value(&report).unwrap();
+        assert_eq!(v["schema"], Report::SCHEMA);
+        assert_eq!(v["schema_version"], Report::SCHEMA_VERSION);
+        assert!(v["things"].is_array());
+        assert!(v["issues"].is_array());
+    }
+
+    #[test]
+    fn parse_rules_dir_and_audit_rules_flags() {
+        let o = parse(&[
+            "--rules-dir".into(),
+            "D:\\rules.d".into(),
+            "--audit-rules".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(o.custom_rules_dir.as_deref(), Some("D:\\rules.d"));
+        assert!(o.audit_rules);
+        assert!(o.as_json);
     }
 }

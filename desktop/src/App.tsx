@@ -6,9 +6,11 @@ import {
   Check,
   ChevronDown,
   Copy,
+  CopyCheck,
   Film,
   Folder,
   FolderGit2,
+  Globe,
   GlobeLock,
   HardDrive,
   History,
@@ -17,6 +19,7 @@ import {
   Loader2,
   Minus,
   Moon,
+  Radar,
   RefreshCw,
   RotateCcw,
   Search,
@@ -29,6 +32,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  checkLatestRelease,
   getDefaultRoots,
   getLastScanDiff,
   getRuntimeInfo,
@@ -54,7 +58,10 @@ import {
 import { APP_NAME, PROTECTED_GUARDRAILS } from "./config/brand";
 import { PREVIEW_REPORT } from "./data/demoReport";
 import { useSmoothProgress } from "./hooks/useSmoothProgress";
+import { useI18n } from "./i18n";
 import { CategoryPage } from "./pages/CategoryPage";
+import { DuplicatesPage } from "./pages/DuplicatesPage";
+import { HeavyPage } from "./pages/HeavyPage";
 import { JournalPage } from "./pages/JournalPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -66,6 +73,7 @@ import type {
   Outcome,
   PlanPreview,
   ReclaimItem,
+  ReleaseCheckResult,
   Report,
   RuntimeInfo,
   ScanDiff,
@@ -86,7 +94,7 @@ import {
 } from "./utils/format";
 
 const CATEGORY_META: Record<
-  Exclude<NavSection, "overview" | "journal" | "settings">,
+  Exclude<NavSection, "overview" | "heavy" | "duplicates" | "journal" | "settings">,
   { title: string; description: string; icon: typeof Box }
 > = {
   projects: {
@@ -131,7 +139,9 @@ const CATEGORY_META: Record<
   },
 };
 
-const NAV_CATEGORIES: Array<Exclude<NavSection, "overview" | "journal" | "settings">> = [
+const NAV_CATEGORIES: Array<
+  Exclude<NavSection, "overview" | "heavy" | "duplicates" | "journal" | "settings">
+> = [
   "projects",
   "caches",
   "vhdx",
@@ -325,6 +335,7 @@ function applyTheme(pref: ColorSchemePref) {
 
 export default function App() {
   const nativeMode = isTauriRuntime();
+  const { locale, setPref, t, isEn } = useI18n();
   const [theme, setTheme] = useState<ColorSchemePref>(getInitialTheme);
   const [scanReq, setScanReq] = useState<ScanRequest>(() => ({
     ...DEFAULT_SCAN_REQ,
@@ -369,7 +380,38 @@ export default function App() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [shieldOpen, setShieldOpen] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<ReleaseCheckResult | null>(null);
   const shieldRef = useRef<HTMLDivElement>(null);
+
+  // 启动 3 秒后静默检查一次新版本（仅在有更新时顶栏亮起温和提示，绝不弹窗打扰）
+  useEffect(() => {
+    if (!nativeMode) return;
+    let enabled = true;
+    try {
+      if (localStorage.getItem("dustpan-auto-check-update") === "false") {
+        enabled = false;
+      }
+    } catch {
+      /* ignore */
+    }
+    if (!enabled) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void checkLatestRelease(runtimeInfo?.version ?? "1.0.0")
+        .then((res) => {
+          if (!cancelled && res.hasUpdate) {
+            setAvailableUpdate(res);
+          }
+        })
+        .catch(() => {
+          /* 离线或限流时静默忽略 */
+        });
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [nativeMode, runtimeInfo?.version]);
 
   const handleThemeChange = useCallback((pref: ColorSchemePref) => {
     setTheme(pref);
@@ -1001,6 +1043,21 @@ export default function App() {
 
           {/* 右侧：克制动作按钮 + Windows 窗口控制 */}
           <div className="flex items-center gap-1.5 shrink-0">
+            {availableUpdate?.hasUpdate && (
+              <button
+                type="button"
+                data-testid="topbar-update-badge"
+                onClick={() => {
+                  setSection("settings");
+                  setInspected(null);
+                }}
+                title={`发现新版本 v${availableUpdate.latestVersion}，点击查看更新日志并一键更新`}
+                className="glass-pill-active px-2.5 py-1 rounded-full text-[11px] font-medium text-[var(--accent-blue)] flex items-center gap-1.5 cursor-pointer"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-blue)]" />
+                <span className="mono">v{availableUpdate.latestVersion}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
@@ -1072,6 +1129,18 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setPref(isEn ? "zh-CN" : "en-US")}
+              title={isEn ? "Switch to Simplified Chinese" : "切换为 English"}
+              aria-label="切换中英文界面"
+              data-testid="lang-toggle-btn"
+              className="glass-pill px-2 h-7 rounded-full flex items-center justify-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <Globe className="w-3 h-3" />
+              <span>{locale === "en-US" ? "EN" : "中"}</span>
+            </button>
 
             <button
               type="button"
@@ -1156,7 +1225,7 @@ export default function App() {
               >
                 <span className="flex items-center gap-2.5">
                   <LayoutDashboard className="w-4 h-4" />
-                  <span>总览</span>
+                  <span>{t("nav.overview")}</span>
                 </span>
                 {report && (
                   <span className="text-[11px] num text-[var(--text-muted)]">
@@ -1167,7 +1236,7 @@ export default function App() {
 
               <div className="space-y-0.5">
                 <div className="px-3 pb-1 text-[10.5px] font-medium tracking-wide text-[var(--text-muted)]">
-                  空间分类
+                  {t("nav.group.analyze")}
                 </div>
                 {NAV_CATEGORIES.map((sec) => {
                   const meta = CATEGORY_META[sec];
@@ -1193,7 +1262,7 @@ export default function App() {
                     >
                       <span className="flex items-center gap-2.5 min-w-0">
                         <Icon className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{meta.title}</span>
+                        <span className="truncate">{t(`nav.${sec}`)}</span>
                       </span>
                       {bytes > 0 && (
                         <span className="text-[11px] num shrink-0 opacity-85">
@@ -1204,11 +1273,50 @@ export default function App() {
                   );
                 })}
               </div>
+
+              <div className="space-y-0.5">
+                <div className="px-3 pb-1 text-[10.5px] font-medium tracking-wide text-[var(--text-muted)]">
+                  {t("nav.group.explore")}
+                </div>
+                <button
+                  type="button"
+                  data-testid="nav-heavy"
+                  onClick={() => {
+                    setSection("heavy");
+                    setInspected(null);
+                  }}
+                  className={`w-full px-3 py-1.5 rounded-xl text-[12.5px] flex items-center gap-2.5 cursor-pointer transition-all ${
+                    section === "heavy"
+                      ? "glass-pill-active text-[var(--accent-blue)] font-semibold"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--glass-inset)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Radar className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t("nav.heavy")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="nav-duplicates"
+                  onClick={() => {
+                    setSection("duplicates");
+                    setInspected(null);
+                  }}
+                  className={`w-full px-3 py-1.5 rounded-xl text-[12.5px] flex items-center gap-2.5 cursor-pointer transition-all ${
+                    section === "duplicates"
+                      ? "glass-pill-active text-[var(--accent-blue)] font-semibold"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--glass-inset)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <CopyCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t("nav.duplicates")}</span>
+                </button>
+              </div>
             </div>
 
             <div className="space-y-0.5 pt-3 border-t border-[var(--glass-hairline)]">
               <button
                 type="button"
+                data-testid="nav-journal"
                 onClick={() => {
                   setSection("journal");
                   setInspected(null);
@@ -1222,7 +1330,7 @@ export default function App() {
               >
                 <span className="flex items-center gap-2.5">
                   <History className="w-3.5 h-3.5" />
-                  <span>清理记录</span>
+                  <span>{t("nav.journal")}</span>
                 </span>
                 {journal.length > 0 && (
                   <span className="text-[11px] num text-[var(--text-muted)]">
@@ -1233,6 +1341,7 @@ export default function App() {
 
               <button
                 type="button"
+                data-testid="nav-settings"
                 onClick={() => {
                   setSection("settings");
                   setInspected(null);
@@ -1244,7 +1353,7 @@ export default function App() {
                 }`}
               >
                 <Settings className="w-3.5 h-3.5" />
-                <span>设置</span>
+                <span>{t("nav.settings")}</span>
               </button>
             </div>
           </nav>
@@ -1252,17 +1361,21 @@ export default function App() {
           {/* 主工作区 */}
           <main className="relative flex-1 min-w-0 h-full flex flex-col">
             <div className="flex-1 overflow-y-auto scroller px-7 py-6">
-              {section !== "journal" && section !== "settings" && !report && (
-                <ScanLaunchView
-                  scanReq={scanReq}
-                  onChangeScanReq={setScanReq}
-                  scanning={scanning}
-                  scanProgress={scanProgress}
-                  smoothPct={smoothScanPct}
-                  finishing={scanFinishing}
-                  onStartScan={() => triggerScan(scanReq)}
-                />
-              )}
+              {section !== "journal" &&
+                section !== "settings" &&
+                section !== "heavy" &&
+                section !== "duplicates" &&
+                !report && (
+                  <ScanLaunchView
+                    scanReq={scanReq}
+                    onChangeScanReq={setScanReq}
+                    scanning={scanning}
+                    scanProgress={scanProgress}
+                    smoothPct={smoothScanPct}
+                    finishing={scanFinishing}
+                    onStartScan={() => triggerScan(scanReq)}
+                  />
+                )}
 
               {section === "overview" && report && (
                 <OverviewPage
@@ -1283,12 +1396,14 @@ export default function App() {
               )}
 
               {section !== "overview" &&
+                section !== "heavy" &&
+                section !== "duplicates" &&
                 section !== "journal" &&
                 section !== "settings" &&
                 report && (
                   <CategoryPage
                     section={section}
-                    title={CATEGORY_META[section].title}
+                    title={t(`nav.${section}`)}
                     description={CATEGORY_META[section].description}
                     report={report}
                     selectedIds={selectedIds}
@@ -1300,6 +1415,22 @@ export default function App() {
                     onBatchSelect={handleBatchSelect}
                   />
                 )}
+
+              {section === "heavy" && (
+                <HeavyPage
+                  defaultRoots={scanReq.roots}
+                  excludePaths={scanReq.exclude_paths}
+                  report={report}
+                />
+              )}
+
+              {section === "duplicates" && (
+                <DuplicatesPage
+                  roots={scanReq.roots}
+                  excludePaths={scanReq.exclude_paths}
+                  onCleaned={refreshJournal}
+                />
+              )}
 
               {section === "journal" && (
                 <JournalPage
@@ -1323,12 +1454,18 @@ export default function App() {
                   runtimeInfo={runtimeInfo}
                   onExportConfig={handleExportConfig}
                   onImportConfig={handleImportConfig}
+                  initialUpdateInfo={availableUpdate}
+                  onUpdateDetected={(res) => setAvailableUpdate(res.hasUpdate ? res : null)}
                 />
               )}
             </div>
 
             {/* 悬浮居中液态透镜操作岛 */}
-            {stats.selectedCount > 0 && section !== "journal" && section !== "settings" && (
+            {stats.selectedCount > 0 &&
+              section !== "journal" &&
+              section !== "settings" &&
+              section !== "heavy" &&
+              section !== "duplicates" && (
               <div className="pointer-events-none absolute bottom-5 inset-x-0 flex justify-center px-6 z-20">
                 <div className="pointer-events-auto glass-floating rounded-full pl-5 pr-2 py-2 flex items-center gap-5 animate-in">
                   <div className="flex items-center gap-2.5 text-xs">

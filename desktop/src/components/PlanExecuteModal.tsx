@@ -310,6 +310,18 @@ export function PlanExecuteModal({
                           {o.label}
                         </div>
                         <div className="text-[11px] text-[var(--text-muted)] mt-0.5">{o.message}</div>
+                        {o.locking_processes && o.locking_processes.length > 0 && (
+                          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                            {o.locking_processes.map((p) => (
+                              <span
+                                key={p.pid}
+                                className="badge badge-amber mono text-[10.5px]"
+                              >
+                                {p.name} (PID {p.pid})
+                              </span>
+                            ))}
+                          </div>
+                        )}
                         {o.recycled === false && (
                           <div className="text-[11px] text-[var(--accent-amber)] mt-0.5 flex items-center gap-1">
                             <AlertTriangle className="w-3 h-3" />

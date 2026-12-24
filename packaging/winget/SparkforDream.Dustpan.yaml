@@ -1,25 +1,23 @@
-# WinGet Manifest Skeleton (submit to microsoft/winget-pkgs under manifests/s/SparkforDream/Dustpan/<version>/)
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: SparkforDream.Dustpan
-PackageVersion: 0.5.0
+PackageVersion: 1.0.0
 PackageLocale: zh-CN
 Publisher: SparkforDream
 PublisherUrl: https://github.com/SparkforDream
 PackageName: Dustpan
 PackageUrl: https://github.com/SparkforDream/dustpan
-License: GNU AGPL-3.0
-LicenseUrl: https://github.com/SparkforDream/dustpan/blob/main/LICENSE
-ShortDescription: Windows AI Agent 与开发者语义磁盘体检及安全清理工具
+License: AGPL-3.0-only
+ShortDescription: AI Agent & Windows developer semantic disk space analyzer and safe cleaner
 Tags:
-  - ai-agent
-  - developer-tools
   - disk-cleaner
-  - wsl2
+  - developer-tools
+  - ai-agent
   - rust
-InstallerType: nullsoft
-Scope: user
+  - mcp
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/SparkforDream/dustpan/releases/download/v0.5.0/Dustpan_0.5.0_x64-setup.exe
-    InstallerSha256: 3211F2656FF65E007D55B01350C78EDAE648D7C12E021AC96C0B0A5094A3CF3A
+    InstallerType: nullsoft
+    InstallerUrl: https://github.com/SparkforDream/dustpan/releases/download/v1.0.0/Dustpan_v1.0.0_x64-setup.exe
+    InstallerSha256: 24E6E073215E6DFCB089AAA1434B798F387F343FC48424E6898E906B33F6CD91
 ManifestType: singleton
 ManifestVersion: 1.6.0

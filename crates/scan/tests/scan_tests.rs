@@ -309,3 +309,28 @@ fn log_shared(items: &[agentsweep_core::ReclaimItem]) {
         );
     }
 }
+
+#[test]
+fn discovers_nested_rust_target_inside_tauri_or_monorepo() {
+    let d = scratch("nested_tauri");
+    let root = d.join("my-app");
+    write(&root.join("package.json"), 50);
+    write(&root.join("package-lock.json"), 50);
+    write(&root.join("node_modules/pkg.js"), 1_500_000);
+
+    let tauri = root.join("desktop/src-tauri");
+    write(&tauri.join("Cargo.toml"), 50);
+    write(&tauri.join("Cargo.lock"), 50);
+    write(&tauri.join("target/debug/app.exe"), 2_000_000);
+    age_path(&root, 100.0);
+
+    let c = cfg(&d);
+    let res = scan_projects(&c);
+    assert!(
+        res.things
+            .iter()
+            .any(|t| t.items.iter().any(|i| i.rule_id == "rust-target")),
+        "嵌套在 Tauri/Monorepo 子目录中的 Rust target 必须被扫出，实际：{:?}",
+        res.things.iter().map(|t| &t.path).collect::<Vec<_>>()
+    );
+}
